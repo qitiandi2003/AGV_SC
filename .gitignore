@@ -1,0 +1,10 @@
+node_modules/
+dist/
+runtime/
+data/
+artifacts/
+release/
+*.log
+config/gateways.local.json
+config/lan.local.json
+README.local.md
