@@ -21,6 +21,8 @@ for (const item of [
   'config/gateways.example.json',
   'tools/announce.sh',
   'docs/使用指南.md',
+  'docs/接入与维护.md',
+  'docs/images',
 ]) {
   cpSync(join(root, item), join(target, item), { recursive: true })
 }

@@ -1,6 +1,6 @@
 # LUXI AGV 车队中控 0.2
 
-[本机工作台](http://127.0.0.1:8210/) · [操作指南](docs/使用指南.md) · [源码与车端边界](ARCHITECTURE.md)
+[本机工作台](http://127.0.0.1:8210/) · [图解操作指南](docs/使用指南.md) · [车机接入与维护](docs/接入与维护.md) · [源码与车端边界](ARCHITECTURE.md)
 
 源码运行需要 Node.js 24 和 npm。在项目目录执行以下命令，再打开上方的本机工作台。
 
@@ -14,7 +14,7 @@ Windows 用户完成依赖安装和构建后，也可以双击 `start.cmd` 启�
 
 ## 车机接入
 
-参考[操作指南](docs/使用指南.md)配置 `config/gateways.local.json`。轮趣 T280 和松灵 TRACER 2.0 的车型 ID 分别为 `wheeltec_4ws` 和 `agilex_tracer_2`。中控逐台读取硬件序列号，与各自的登记值核对。
+参考[车机接入与维护](docs/接入与维护.md)配置 `config/gateways.local.json`。轮趣 T280 和松灵 TRACER 2.0 的车型 ID 分别为 `wheeltec_4ws` 和 `agilex_tracer_2`。中控逐台读取硬件序列号，与各自的登记值核对。
 
 在车机详情点击“连接主控”。配置同一凭据组后，可勾选另一台已登记主控，输入一次密码。可以单独断开任一主控。SSH 密码仅保留在进程内存中。现场配置、运行环境和 `data/fleet.sqlite` 数据库均不随源码提交。
 
