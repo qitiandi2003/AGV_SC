@@ -4,13 +4,14 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { check, Problem } from './errors.mjs'
 import { sameLan, serveLan } from './lan.mjs'
+import { OperatorSessions } from './operator-sessions.mjs'
 
 const types = { '.css': 'text/css', '.js': 'text/javascript', '.html': 'text/html', '.svg': 'image/svg+xml' }
 function respond(res, status, body, type = 'application/json') {
   res.writeHead(status, { 'Content-Type': type + '; charset=utf-8' })
   res.end(type === 'application/json' ? JSON.stringify(body) : body)
 }
-async function parse(req) {
+async function parse(req, limit = 16384) {
   check(
     req.headers['content-type']?.split(';')[0] === 'application/json',
     '仅接受 JSON',
@@ -21,7 +22,7 @@ async function parse(req) {
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    check(size < 16384, '内容过长', 413, 'LIMIT')
+    check(size < limit, '内容过长', 413, 'LIMIT')
     chunks.push(chunk)
   }
   try {
@@ -31,7 +32,7 @@ async function parse(req) {
   }
 }
 
-export function webServer(createCenter, dist, lanConfig) {
+export function webServer(createCenter, dist, lanConfig, startLan = serveLan) {
   let center, lan
   const clients = new Set(),
     assets = new Map()
@@ -53,6 +54,53 @@ export function webServer(createCenter, dist, lanConfig) {
     }
   }
   const controls = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false })
+  const sessions = new OperatorSessions()
+  const remoteControls = new Map()
+  const tokenOf = (req) => /(?:^|;\s*)agv_operator=([\w-]{43})(?:;|$)/.exec(req.headers.cookie || '')?.[1]
+  const operator = (req) => sessions.lookup(req.socket.remoteAddress, tokenOf(req))
+  const sessionCookie = (token, age) =>
+    'agv_operator=' + token + '; Path=/api/v1/; HttpOnly; SameSite=Strict; Max-Age=' + age
+  function closeExpired() {
+    for (const [ws, allowed] of remoteControls) {
+      if (!allowed()) {
+        remoteControls.delete(ws)
+        ws.terminate()
+      }
+    }
+  }
+  function permissions(req, res, local, body) {
+    const ip = req.socket.remoteAddress
+    const session = local ? null : operator(req)
+    if (req.method === 'GET') {
+      if (local) return respond(res, 200, { role: 'admin', sessions: sessions.list() })
+      return respond(
+        res,
+        200,
+        session ? { role: 'operator', expiresAt: session.expiresAt } : { role: 'viewer' },
+      )
+    }
+    if (local && body?.action === 'issue') return respond(res, 200, sessions.issue())
+    if (local && body?.action === 'revoke') {
+      check(sessions.revoke(body.id), '设备授权已失效', 404, 'SESSION_GONE')
+      closeExpired()
+      return respond(res, 200, { ok: true })
+    }
+    if (!local && body?.action === 'logout') {
+      if (session) sessions.revoke(session.id)
+      closeExpired()
+      res.setHeader('Set-Cookie', sessionCookie('', 0))
+      return respond(res, 200, { role: 'viewer' })
+    }
+    if (!local && !session && body?.action === 'redeem') {
+      const grant = sessions.redeem(ip, body.code)
+      res.setHeader(
+        'Set-Cookie',
+        sessionCookie(grant.token, Math.floor((grant.expiresAt - Date.now()) / 1000)),
+      )
+      return respond(res, 200, { role: 'operator', expiresAt: grant.expiresAt })
+    }
+    throw new Problem(403, 'ACCESS_DENIED', '当前设备没有此操作权限')
+  }
   function access(req) {
     const { localAddress, remoteAddress, localPort } = req.socket,
       host = req.headers.host
@@ -73,7 +121,9 @@ export function webServer(createCenter, dist, lanConfig) {
       403,
       'LAN_ONLY',
     )
-    return false
+    // Visits from the host itself may also use its advertised LAN URL.
+    // Never infer the peer from forwarding headers or the URL alone.
+    return localAddress === remoteAddress
   }
   function upgrade(req, socket, head) {
     try {
@@ -82,9 +132,17 @@ export function webServer(createCenter, dist, lanConfig) {
       const path = new URL(req.url, 'http://' + req.headers.host)
       const nav = center.connections.get(path.searchParams.get('key'))?.nav
       check(path.pathname === '/api/v1/navigation' && nav && controls.clients.size < 24, '无可用调度通道')
-      controls.handleUpgrade(req, socket, head, (ws) =>
-        nav.attach(ws, local, path.searchParams.get('view') === 'maps'),
-      )
+      const peer = req.socket.remoteAddress,
+        token = tokenOf(req)
+      const allowed = () => !!sessions.lookup(peer, token)
+      controls.handleUpgrade(req, socket, head, (ws) => {
+        const remote = !local && allowed()
+        if (remote) {
+          remoteControls.set(ws, allowed)
+          ws.once('close', () => remoteControls.delete(ws))
+        }
+        nav.attach(ws, remote ? allowed : local, path.searchParams.get('view') === 'maps')
+      })
     } catch {
       socket.destroy()
     }
@@ -111,16 +169,46 @@ export function webServer(createCenter, dist, lanConfig) {
           (frames || "'none'") +
           "; frame-ancestors 'none'; base-uri 'none'",
       )
-      if (!local) check(req.method === 'GET' && path !== '/api/v1/export', '局域网仅限查看', 403, 'READ_ONLY')
       check(!req.headers.origin || req.headers.origin === 'http://' + host, '来源不匹配', 403, 'ORIGIN')
+      if (path === '/api/v1/access' && ['GET', 'POST'].includes(req.method)) {
+        if (req.method === 'POST') {
+          check(req.headers.origin === 'http://' + host, '请在中控页面操作', 403, 'ORIGIN')
+          body = await parse(req)
+        }
+        return permissions(req, res, local, body)
+      }
+      if (!local) {
+        const order = req.method === 'POST' && ['/api/v1/orders', '/api/v1/orders/cancel'].includes(path)
+        check(
+          (req.method === 'GET' && path !== '/api/v1/export') ||
+            (order && req.headers.origin === 'http://' + host && operator(req)),
+          '该操作需要授权或仅限中控本机',
+          403,
+          'READ_ONLY',
+        )
+      }
       if (req.method === 'GET') {
         if (path.startsWith('/api/v1/map-preview?')) {
           const q = new URL(path, 'http://' + host).searchParams
           const mapping = center.connections.get(q.get('key'))?.nav?.mapping
           check(mapping, '未登记该车地图服务', 404)
-          const { body, type } = await mapping.preview(q)
-          res.writeHead(200, { 'Content-Type': type })
-          return res.end(body)
+          if (res.destroyed) return
+          // A GET request can finish reading long before its response is ready.
+          // Only the response closing while waiting cancels this one preview.
+          const controller = new AbortController()
+          const cancel = () => controller.abort()
+          res.once('close', cancel)
+          try {
+            const { body, type } = await mapping.preview(q, controller.signal)
+            if (res.destroyed || controller.signal.aborted) return
+            res.writeHead(200, { 'Content-Type': type })
+            return res.end(body)
+          } catch (err) {
+            if (!res.destroyed && !controller.signal.aborted) throw err
+            return
+          } finally {
+            res.off('close', cancel)
+          }
         }
         if (assets.has(path)) return respond(res, 200, assets.get(path), types[extname(path)] || 'text/html')
         if (path === '/api/v1/health') return respond(res, 200, { app: 'luxi-agv-center', version: 2 })
@@ -139,7 +227,8 @@ export function webServer(createCenter, dist, lanConfig) {
         }
       }
       if (req.method === 'POST' && path.startsWith('/api/v1/')) {
-        body = await parse(req)
+        body = await parse(req, path === '/api/v1/orders' ? 131072 : 16384)
+        if (!local) check(operator(req), '授权已失效', 403, 'READ_ONLY')
         if (path === '/api/v1/board')
           check(req.headers.origin === 'http://' + host, '请在本机页面连接主控', 403, 'ORIGIN')
         const result = center.write(path.slice(7), body)
@@ -164,10 +253,11 @@ export function webServer(createCenter, dist, lanConfig) {
   server.once('listening', () => {
     // Reserve the loopback port before touching the single-writer database.
     center = typeof createCenter === 'function' ? createCenter() : createCenter
-    if (lanConfig) lan = serveLan(lanConfig, server.address().port, handle, upgrade)
+    if (lanConfig) lan = startLan(lanConfig, server.address().port, handle, upgrade)
     sent = performance.now()
     push = setInterval(() => {
       const now = performance.now()
+      if (remoteControls.size) closeExpired()
       if (center.dirty || now - sent >= 500) {
         broadcast()
         sent = now

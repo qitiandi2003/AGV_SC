@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { Bonjour } from 'bonjour-service'
 import { Board } from './board.mjs'
 import { Jobs } from './jobs.mjs'
-import { Navigation } from './navigation.mjs'
+import { Navigation, checkedPoint } from './navigation.mjs'
+import { comparable } from './traffic.mjs'
 import { knownChassis } from './chassis.mjs'
 import { Observer, validId, privateIP } from './observer.mjs'
 import { check, Problem } from './errors.mjs'
@@ -197,7 +198,8 @@ export class Center {
       )
       .all()
     for (const j of orders) {
-      j.run = this.jobs.get(j.id)
+      j.route = this.jobs.route(j.id)
+      j.run = this.jobs.get(j.id, j.route)
       j.done = j.run?.state === 'done'
       const match = vehicles.filter(
         (v) =>
@@ -208,17 +210,38 @@ export class Center {
           (!j.target || j.target === v.id) &&
           (!j.model || j.model === v.catalog.model.id),
       )
-      const candidate = match.find(
+      const wrongMap =
+        j.route && match.some((v) => v.navigation?.online && v.navigation.mapId !== j.route.map)
+      const available = match.filter(
         (v) =>
           v.navigation?.online &&
+          (!j.route || v.navigation.mapId === j.route.map) &&
           !v.navigation.active &&
           !v.navigation.running &&
           !['mapping', 'starting', 'aligning', 'stopping'].includes(v.navigation.mapping),
       )
-      j.candidate = j.run?.serial || candidate?.id || null
+      const candidate = available.find((v) => !v.navigation.calibration?.startBlock) || available[0]
+      const head = candidate?.navigation.traffic?.next
+      const queued = j.route && head && head !== j.id
+      const calibration = candidate?.navigation?.calibration
+      const waiting = calibration?.locationBlock
+        ? '需更换匹配地图'
+        : calibration?.startBlock
+          ? '仅可规划路径'
+          : '待调度'
+      j.candidate = j.run?.serial || (queued ? null : candidate?.id) || null
       j.reason = j.cancelled
         ? '已撤销'
-        : j.run?.reason || (!match.length ? '等待匹配车机' : candidate ? '待调度' : '等待可用导航通道')
+        : wrongMap && !j.done
+          ? '等待加载工单地图'
+          : j.run?.reason ||
+            (queued
+              ? '排队 · 等待 #' + head
+              : !match.length
+                ? '等待匹配车机'
+                : candidate
+                  ? waiting
+                  : '等待可用导航通道')
     }
     return {
       boot_id: this.boot,
@@ -238,7 +261,7 @@ export class Center {
       orders: this.db
         .prepare('SELECT * FROM orders')
         .all()
-        .map((j) => ({ ...j, run: this.jobs.get(j.id) })),
+        .map((j) => ({ ...j, run: this.jobs.get(j.id), route: this.jobs.route(j.id) })),
       journal: this.db.prepare('SELECT * FROM logs').all(),
     }
   }
@@ -292,10 +315,68 @@ export class Center {
           o.stop()
         }
       } else if (path === '/orders') {
-        const { src, dst, priority, model = '', target = '' } = d
+        const { priority, route } = d
+        let { src, dst, model = '', target = '' } = d
+        let nav, assignments
+        if (route !== undefined) {
+          check(Array.isArray(route?.points) && route.points.length, '请至少选择一个地图点位')
+          nav = [...this.connections.values()].find((o) => o.nav?.serial === target)?.nav
+          check(
+            nav &&
+              nav.trusted() &&
+              nav.model === model &&
+              nav.currentMap() &&
+              !nav.state.loading &&
+              nav.map?.id === route.map &&
+              nav.state.map_id === route.map,
+            '车机或运行地图已变化，请重新选择',
+            409,
+            'CONFLICT',
+          )
+          src = route.points[0]?.name
+          dst = route.points.at(-1)?.name
+          if (route.assignments !== undefined) {
+            check(
+              Array.isArray(route.assignments) && route.assignments.length === route.points.length,
+              '每个点位都需要指定执行车辆',
+            )
+            const cars = new Map(
+              [...this.connections.values()].filter((o) => o.nav).map((o) => [o.nav.serial, o.nav]),
+            )
+            assignments = route.assignments.map((a, i) => {
+              const car = cars.get(a?.target)
+              check(
+                car &&
+                  car.trusted() &&
+                  car.model === a.model &&
+                  car.currentMap() &&
+                  !car.state.loading &&
+                  car.state.map_id === a.map &&
+                  car.map?.id === a.map &&
+                  comparable(nav.map, car.map) &&
+                  Date.now() - car.seen < 700,
+                '第 ' + (i + 1) + ' 站的车辆或地图已变化，请核对分配',
+                409,
+                'CONFLICT',
+              )
+              const point = route.points[i]
+              check(point && typeof point.name === 'string', '请核对点位名称')
+              checkedPoint(nav.map, point)
+              checkedPoint(car.map, point)
+              return {
+                target: car.serial,
+                model: car.model,
+                map: car.map.id,
+                mapName: car.map.name || car.currentMap().map_name || car.map.id,
+              }
+            })
+            target = assignments[0].target
+            model = assignments[0].model
+          }
+        }
         check(
           [src, dst].every((x) => typeof x === 'string' && x.trim().length && x.length <= 50) &&
-            src.trim() !== dst.trim(),
+            (nav || src.trim() !== dst.trim()),
           '请填写不同的起点和终点',
         )
         check([1, 2, 3].includes(priority), '优先级无效')
@@ -319,7 +400,25 @@ export class Center {
           )
           .run(src.trim(), dst.trim(), model, target, priority, Date.now())
         result.body.order_id = r.lastInsertRowid
-        this.log('工单', '登记 #' + r.lastInsertRowid + ' · ' + src.trim() + ' → ' + dst.trim())
+        if (nav)
+          this.jobs.bindRoute(
+            r.lastInsertRowid,
+            nav.serial,
+            route.map,
+            nav.map.name || nav.currentMap().map_name,
+            route.points,
+            assignments,
+          )
+        this.log(
+          '工单',
+          '登记 #' +
+            r.lastInsertRowid +
+            ' · ' +
+            (nav ? route.points.length + ' 个点位 · ' + target + ' · ' : '') +
+            src.trim() +
+            ' → ' +
+            dst.trim(),
+        )
       } else if (path === '/orders/cancel') {
         check(seqId(d.id) && seqId(d.rev), '无效工单号')
         this.jobs.cancel(d.id)

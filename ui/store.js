@@ -1,5 +1,26 @@
 import { ref, shallowRef, computed } from 'vue'
-export const readOnly = !['127.0.0.1', 'localhost'].includes(location.hostname)
+// The server decides roles from the actual socket and the device session.
+export let role = 'viewer',
+  readOnly = true,
+  admin = false
+async function accessRole() {
+  const r = await fetch('/api/v1/access', { cache: 'no-store', signal: AbortSignal.timeout(3500) })
+  if (!r.ok) throw Error('访问权限查询失败')
+  return (await r.json()).role
+}
+export async function initializeAccess() {
+  role = await accessRole().catch(() => 'viewer')
+  admin = role === 'admin'
+  readOnly = !admin && role !== 'operator'
+}
+async function recheckAccess() {
+  const next = await accessRole().catch(() => null)
+  // Remount from a fresh snapshot and reconnect all channels on a role change.
+  if (next && next !== role) location.reload()
+}
+const requestId = () =>
+  crypto.randomUUID?.() ||
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
 export const data = shallowRef(null),
   online = ref(false),
   busy = ref(false),
@@ -34,6 +55,8 @@ export function toast(s) {
 export function connect() {
   let last = Date.now()
   const source = new EventSource('/api/v1/stream')
+  source.onopen = recheckAccess
+  const authTimer = admin ? null : setInterval(recheckAccess, 5000)
   source.onmessage = (e) => {
     const next = JSON.parse(e.data)
     if (!Array.isArray(next.vehicles)) return
@@ -50,6 +73,7 @@ export function connect() {
   }, 500)
   return () => {
     clearInterval(t)
+    clearInterval(authTimer)
     source.close()
   }
 }
@@ -60,7 +84,7 @@ export async function send(path, body) {
     const r = await fetch('/api/v1/' + path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...body, boot_id: data.value.boot_id, request_id: crypto.randomUUID() }),
+      body: JSON.stringify({ ...body, boot_id: data.value.boot_id, request_id: requestId() }),
       signal: AbortSignal.timeout(5000),
     })
     const obj = await r.json()

@@ -13,10 +13,10 @@ function stationName(value) {
   )
   return value.trim()
 }
-function reason({ state, leg }) {
-  const place = leg === 'pickup' ? '起点' : '终点'
+function reason({ state, leg }, route) {
+  const place = route ? route.names[route.completed] : leg === 'pickup' ? '起点' : '终点'
   if (state === 'running') return '前往' + place
-  if (state === 'pickup_done') return '已到起点，等待确认发往终点'
+  if (state === 'pickup_done') return route ? '待发往 ' + place : '已到起点，等待确认发往终点'
   if (state === 'review') return '待复核，需确认车辆已停稳'
   if (state === 'ready') return '等待重新规划至' + place
   return '已到终点，工单完成'
@@ -38,6 +38,11 @@ export class Jobs {
         state TEXT NOT NULL CHECK(state IN ('ready','running','review','pickup_done','done'))
       );
       CREATE UNIQUE INDEX IF NOT EXISTS job_one_per_vehicle ON job_runs(serial) WHERE state <> 'done';
+      CREATE TABLE IF NOT EXISTS job_routes(
+        order_id INTEGER PRIMARY KEY REFERENCES orders(id),
+        map TEXT NOT NULL, map_name TEXT NOT NULL, points TEXT NOT NULL,
+        completed INTEGER NOT NULL DEFAULT 0
+      );
     `)
     // The new process cannot infer what happened to a goal sent by the previous one.
     this.transaction(() =>
@@ -91,7 +96,19 @@ export class Jobs {
     scope(serial, map)
     const name = stationName(value)
     this.transaction(() => {
-      // Entries cannot be overwritten. Protect both legs until the entire order is released.
+      // A queued route already refers to exact poses, even before it reserves a vehicle.
+      const queued = this.db
+        .prepare(
+          `
+        SELECT 1 FROM job_routes r JOIN orders o ON o.id=r.order_id, json_each(r.points) p
+        WHERE COALESCE(json_extract(p.value,'$.source'),o.target)=?
+          AND COALESCE(json_extract(p.value,'$.sourceMap'),r.map)=?
+          AND COALESCE(json_extract(p.value,'$.temporary'),0)=0
+          AND NOT o.cancelled AND r.completed<json_array_length(r.points)
+          AND json_extract(p.value,'$.name')=? LIMIT 1`,
+        )
+        .get(serial, map, name)
+      conflict(!queued, '工位已被点位工单绑定，请先完成或撤销工单')
       const inUse = this.db
         .prepare(
           `SELECT 1 FROM job_runs j JOIN orders o ON j.order_id=o.id
@@ -114,9 +131,66 @@ export class Jobs {
         ?.order_id ?? null
     )
   }
-  get(id) {
+  rank(id, rev) {
+    return this.db.prepare('SELECT priority FROM orders WHERE id=? AND rev=? AND cancelled=0').get(id, rev)
+  }
+  firstRoute(serial, map) {
+    return (
+      this.active(serial) ||
+      this.db
+        .prepare(
+          `
+      SELECT o.id FROM orders o JOIN job_routes r ON r.order_id=o.id
+      WHERE o.target=? AND r.map=? AND NOT o.cancelled AND r.completed<json_array_length(r.points)
+      ORDER BY o.priority DESC,o.id LIMIT 1`,
+        )
+        .get(serial, map)?.id
+    )
+  }
+  bindRoute(id, serial, map, mapName, points, assignments) {
+    scope(serial, map)
+    check(this.db.isTransaction, '点位工单需要事务')
+    check(Array.isArray(points) && points.length > 0, '请至少选择一个地图点位')
+    const saved = new Map(this.stations(serial, map).map((p) => [p.name, p]))
+    const used = new Set()
+    const confirmed = points.map((p, i) => {
+      const name = stationName(p?.name)
+      conflict(!used.has(name), '点位名称不能重复')
+      used.add(name)
+      const station = saved.get(name)
+      const binding = assignments ? { source: serial, sourceMap: map, assigned: assignments[i] } : null
+      if (binding && p.temporary === true) {
+        conflict(!station, '临时点名称与已有工位重复')
+        check([p.x, p.y, p.yaw].every(Number.isFinite), '无效的临时点')
+        return { name, x: p.x, y: p.y, yaw: p.yaw, temporary: true, ...binding }
+      }
+      conflict(station && ['x', 'y', 'yaw'].every((k) => station[k] === p[k]), '点位重复或已变化，请重新选择')
+      saved.delete(name)
+      return { ...station, ...binding }
+    })
+    this.db
+      .prepare('INSERT INTO job_routes(order_id,map,map_name,points) VALUES(?,?,?,?)')
+      .run(id, assignments?.[0].map || map, mapName || map, JSON.stringify(confirmed))
+  }
+  route(id) {
+    const row = this.db
+      .prepare('SELECT map,map_name,points,completed FROM job_routes WHERE order_id=?')
+      .get(id)
+    if (!row) return null
+    const points = JSON.parse(row.points)
+    return {
+      map: row.map,
+      mapName: row.map_name,
+      names: points.map((p) => p.name),
+      ...(points[0]?.assigned
+        ? { assignments: points.map((p) => p.assigned), current: points[row.completed] || null }
+        : {}),
+      completed: row.completed,
+    }
+  }
+  get(id, route = this.route(id)) {
     const job = this.db.prepare('SELECT serial,map,leg,state FROM job_runs WHERE order_id=?').get(id)
-    return job ? { ...job, reason: reason(job) } : null
+    return job ? { ...job, reason: reason(job, route) } : null
   }
   order(id, rev) {
     check(positive(id) && positive(rev), '无效工单号或版本')
@@ -137,6 +211,32 @@ export class Jobs {
     if (job) {
       conflict(job.serial === serial && job.map === map, '工单已绑定其他车辆或地图')
       conflict(job.state === 'ready' || job.state === 'pickup_done', job.reason)
+    }
+    const route = this.db.prepare('SELECT map,points,completed FROM job_routes WHERE order_id=?').get(id)
+    if (route) {
+      conflict(route.map === map && order.target === serial, '请切换至工单绑定的车辆和地图')
+      const points = JSON.parse(route.points)
+      const point = points[route.completed]
+      if (point?.assigned) {
+        conflict(
+          point.assigned.target === serial && point.assigned.model === model && point.assigned.map === map,
+          '当前站的执行车机或地图不符',
+        )
+      }
+      const station = point?.temporary
+        ? point
+        : point && this.station(point.source || serial, point.sourceMap || map, point.name)
+      conflict(
+        station && ['x', 'y', 'yaw'].every((k) => station[k] === point[k]),
+        '工单点位已变化，请重新登记',
+      )
+      return {
+        name: station.name,
+        x: station.x,
+        y: station.y,
+        yaw: station.yaw,
+        leg: route.completed === points.length - 1 ? 'drop' : 'pickup',
+      }
     }
     const pickup = this.station(serial, map, order.src)
     const drop = this.station(serial, map, order.dst)
@@ -169,6 +269,22 @@ export class Jobs {
         .get(serial)
       if (!run || (token && (token.id !== run.id || token.rev !== run.rev))) return false
       const state = !success ? 'review' : run.leg === 'pickup' ? 'pickup_done' : 'done'
+      if (success) {
+        const route = this.route(run.id)
+        const next = route?.assignments?.[route.completed + 1]
+        this.db
+          .prepare('UPDATE job_routes SET completed=completed+1,map=COALESCE(?,map) WHERE order_id=?')
+          .run(next?.map ?? null, run.id)
+        // Keep one order and its progress. A completed leg transfers ownership only
+        // after the gateway confirms arrival and the chassis has stopped.
+        if (next && next.target !== serial) {
+          this.db.prepare('DELETE FROM job_runs WHERE order_id=?').run(run.id)
+          this.db
+            .prepare('UPDATE orders SET target=?,model=?,rev=rev+1 WHERE id=?')
+            .run(next.target, next.model, run.id)
+          return true
+        }
+      }
       this.db.prepare('UPDATE job_runs SET state=? WHERE order_id=?').run(state, run.id)
       this.db.prepare('UPDATE orders SET rev=rev+1 WHERE id=?').run(run.id)
       return true

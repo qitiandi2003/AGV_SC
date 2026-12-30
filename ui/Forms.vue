@@ -1,7 +1,8 @@
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { X, Check, ArrowLeftRight, Info, Eye, EyeOff, TriangleAlert } from '@lucide/vue'
-import { vehicles, models, send, toast, online, busy, label, notice, readOnly } from './store'
+import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { X, Check, Route, Info, Eye, EyeOff, TriangleAlert } from '@lucide/vue'
+import { vehicles, orders, send, toast, online, busy, label, notice, readOnly } from './store'
+import RoutePoints from './RoutePoints.vue'
 
 const props = defineProps({ modal: Object })
 const emit = defineEmits(['close', 'created'])
@@ -9,14 +10,14 @@ const { type, item } = props.modal
 const title = {
   board: '连接主控',
   add: '登记车端地址',
-  order: '登记运输工单',
+  order: '新建地图工单',
   cancel: '撤销工单',
   remove: '移除车端地址',
 }
 const action = {
   board: '确认连接',
   add: '确认登记',
-  order: '确认登记',
+  order: '加入队列',
   cancel: '确认撤销',
   remove: '确认移除',
 }
@@ -31,19 +32,21 @@ const ip = ref(''),
   shared = ref(true)
 const inactive = computed(() => readOnly || !online.value || busy.value || submitting.value)
 let composing = false
-const car = type === 'order' ? item?.vehicle : null
-const modelOf = (v) => v?.catalog?.model?.id || v?.modelId || v?.expected || ''
-const available = (v) => v?.online && v.id && v.status === 'online' && !!v.catalog?.model?.id
-const f = ref({
-  src: item?.src || '',
-  dst: item?.dst || '',
-  model: modelOf(car),
-  target: available(car) ? car.id : '',
-  priority: [1, 2, 3].includes(item?.priority) ? item.priority : 2,
-})
+const isOrder = type === 'order'
+const selected = ref([])
+const pendingPoint = ref(null)
+let initial = item?.initial
+const modelOf = (v) => v.catalog.model.id
 const allowed = computed(() =>
-  vehicles.value.filter((v) => available(v) && (!f.value.model || f.value.model === modelOf(v))),
+  vehicles.value.filter(
+    (v) => v.online && v.id && v.status === 'online' && v.catalog?.model?.id && v.navigation?.enabled,
+  ),
 )
+const source = isOrder && allowed.value.find((v) => v.id === item?.vehicle?.id)
+const f = ref({
+  target: source?.id || (isOrder && !item?.vehicle && allowed.value.length === 1 ? allowed.value[0].id : ''),
+  priority: 2,
+})
 const assigned = computed(() => allowed.value.find((v) => v.id === f.value.target))
 const staleTarget = computed(() => !!f.value.target && !assigned.value)
 const peers = computed(() => vehicles.value.find((v) => v.key === item?.key)?.sharedHosts || [])
@@ -52,25 +55,40 @@ const peersChanged = computed(
     shared.value && item?.sharedHosts?.length && peers.value.some((host) => !item.sharedHosts.includes(host)),
 )
 
-// Dispatch already passes its stations. Other entry points only need to read
-// the selected vehicle's current map through the existing local gateway.
-const sourceStations = computed(
-  () =>
-    Array.isArray(item?.stations) &&
-    car?.id &&
-    (!f.value.target || f.value.target === car.id) &&
-    (!f.value.model || f.value.model === modelOf(car)),
-)
 const suggestions = ref(null)
+const stationMap = ref('')
+const raster = shallowRef(null)
+const feed = shallowRef(null)
+const disconnected = ref(false)
+const reconnect = ref(0)
 const stationKey = computed(() =>
-  type === 'order' && !sourceStations.value && !readOnly && online.value && assigned.value?.navigation?.online
+  type === 'order' && !readOnly && online.value && assigned.value?.navigation?.online
     ? assigned.value.key
     : '',
 )
 watch(
-  stationKey,
-  (key, _, cleanup) => {
-    suggestions.value = null
+  [stationKey, reconnect],
+  ([key], _, cleanup) => {
+    disconnected.value = false
+    raster.value = feed.value = null
+    pendingPoint.value = null
+    function update(map = '', points = null) {
+      if (stationMap.value === map && JSON.stringify(suggestions.value) === JSON.stringify(points)) return
+      const changed =
+        stationMap.value !== map ||
+        selected.value.some((s) => {
+          const saved = points?.find((p) => p.name === s.name)
+          return s.temporary ? !!saved : !saved || !samePose(saved, s)
+        })
+      if (changed && (selected.value.length || pendingPoint.value)) {
+        pendingPoint.value = null
+        selected.value = []
+        error.value = '车机、地图或点位已变化，请重新选择。'
+      }
+      stationMap.value = map
+      suggestions.value = points
+    }
+    update()
     if (!key) return
     const socket = new WebSocket(
       'ws://' + location.host + '/api/v1/navigation?key=' + encodeURIComponent(key),
@@ -79,15 +97,21 @@ watch(
       if (stationKey.value !== key || typeof data !== 'string') return
       try {
         const msg = JSON.parse(data)
-        if (msg.type === 'dispatch')
-          suggestions.value = msg.state?.map_id && Array.isArray(msg.stations) ? msg.stations : null
+        if (msg.type === 'navigation.map') raster.value = msg
+        if (msg.type === 'dispatch') {
+          feed.value = msg
+          if (msg.state?.map_id && !msg.state.loading && Array.isArray(msg.stations))
+            update(msg.state.map_id, msg.stations)
+          else update()
+        }
       } catch {
-        suggestions.value = null
+        update()
         socket.close()
       }
     }
     socket.onclose = () => {
-      suggestions.value = null
+      disconnected.value = true
+      update()
     }
     cleanup(() => {
       socket.onclose = socket.onmessage = null
@@ -96,47 +120,109 @@ watch(
   },
   { immediate: true },
 )
-const stationNames = computed(() => {
-  const options = sourceStations.value ? item.stations : suggestions.value
-  return options?.map((t) => t.name).filter(Boolean) || []
-})
-const field = ref(f.value.src ? 'dst' : 'src')
-function choose(name) {
-  const key = field.value
-  f.value[key] = name
-  clearError()
-  if (key === 'src' && !f.value.dst) field.value = 'dst'
-  focus(field.value)
+const mapReady = computed(() => !!stationMap.value && stationMap.value === assigned.value?.navigation?.mapId)
+const mapImage = computed(() =>
+  raster.value?.boot_id === feed.value?.state?.boot_id && raster.value?.map?.id === stationMap.value
+    ? raster.value?.map
+    : null,
+)
+const recipients = computed(() =>
+  allowed.value
+    .filter(
+      (v) =>
+        v.navigation?.online &&
+        v.navigation.mapId &&
+        (v.id === assigned.value?.id ||
+          feed.value?.nearby?.some((n) => n.serial === v.id && n.mapId === v.navigation.mapId)),
+    )
+    .map((v) => ({
+      target: v.id,
+      model: modelOf(v),
+      map: v.navigation.mapId,
+      label: label(v) + ' · ' + v.host,
+    })),
+)
+function samePose(a, b) {
+  return a.x === b.x && a.y === b.y && a.yaw === b.yaw
 }
-function swap() {
-  const src = f.value.src
-  f.value.src = f.value.dst
-  f.value.dst = src
-  clearError()
-}
-function changeModel() {
-  if (staleTarget.value) f.value.target = ''
-  clearError()
-}
-const orderHint = computed(() => {
-  if (staleTarget.value) return '目标车机已不可用，请重新选择或改为待匹配。'
-  if (assigned.value && !assigned.value.navigation?.enabled)
-    return '该车暂无自动导航接口。工单可登记，需等待车端接入。'
-  if (assigned.value?.catalog?.busy || assigned.value?.navigation?.active)
-    return '该车正在作业。工单登记后将等待车辆空闲。'
+watch([mapReady, mapImage], () => {
+  if (!mapReady.value || !mapImage.value || !initial) return
+  const t = initial
+  initial = null
+  const car = recipients.value.find((c) => c.target === t.serial)
   if (
-    stationNames.value.length &&
-    [f.value.src, f.value.dst].some((v) => v.trim() && !stationNames.value.includes(v.trim()))
+    !car ||
+    t.serial !== f.value.target ||
+    t.map !== stationMap.value ||
+    t.boot !== feed.value.state.boot_id
   )
-    return '有工位名称未匹配。可先登记，规划前请在对应地图补齐工位。'
-  return '登记后进入队列。需在实车调度页复核路线并确认启动。'
+    return warn('', '车辆或地图已变化，请重新选点。')
+  const saved = suggestions.value.find(
+    (p) => samePose(p, t.point) && (!t.point.name || t.point.name === p.name),
+  )
+  if (saved) selected.value = [{ ...saved, car }]
+  else if (t.point.name) warn('', '原工位已变化，请重新选点。')
+  else pendingPoint.value = t.point
+})
+const routeReady = computed(
+  () =>
+    !pendingPoint.value &&
+    mapReady.value &&
+    !!mapImage.value &&
+    !!selected.value.length &&
+    selected.value.every((p) =>
+      recipients.value.some(
+        (v) => v.target === p.car.target && v.map === p.car.map && v.model === p.car.model,
+      ),
+    ),
+)
+const firstCar = computed(() => vehicles.value.find((v) => v.id === selected.value[0]?.car?.target))
+const ahead = computed(() => {
+  const v = firstCar.value
+  if (!v) return null
+  // The server still rechecks the queue at planning and start time.
+  return (
+    v.navigation?.active ||
+    orders.value.find(
+      (j) =>
+        j.route &&
+        !j.cancelled &&
+        !j.done &&
+        j.target === v.id &&
+        j.route.map === v.navigation?.mapId &&
+        j.priority >= f.value.priority,
+    )?.id
+  )
+})
+const canPreview = computed(() => {
+  const v = firstCar.value
+  return (
+    routeReady.value && v && !ahead.value && !v.catalog?.busy && !v.navigation.running && v.navigation.located
+  )
+})
+const crossVehicle = computed(() => selected.value.some((p) => p.car.target !== f.value.target))
+const orderHint = computed(() => {
+  if (staleTarget.value) return '地图来源车辆已离线，请重新选择。'
+  if (!allowed.value.length) return '暂无可用地图。请先接入车辆并连接导航服务。'
+  if (!assigned.value) return '请选择一台车辆，读取当前地图和已保存的工位。'
+  if (!stationKey.value) return '导航服务未连接，请检查车机或选择其他地图。'
+  if (disconnected.value) return '地图连接已断开。'
+  if (!assigned.value.navigation.mapId) return '该车尚未加载地图。请先在地图中心加载地图。'
+  if (!mapReady.value || !mapImage.value) return '正在读取地图和工位…'
+  if (pendingPoint.value) return '请先添加或取消地图上的临时点。'
+  if (selected.value.length && !routeReady.value) return '车辆或地图已变化，请重新分配标红的站点。'
+  if (ahead.value) return '首站车辆需先完成工单 #' + ahead.value + '，本单可先排队。'
+  if (selected.value.length && !firstCar.value?.navigation?.located) return '首站车辆尚未定位，可先加入队列。'
+  if (selected.value.length && !canPreview.value) return '首站车辆正在作业，可先加入队列。'
+  if (crossVehicle.value) return '跨车沿用同一组坐标。请核对地图对齐、目标和朝向。'
+  return '规划只预览路线。每站出发前需单独确认。'
 })
 function focus(name) {
   dialog.value?.querySelector('[name="' + name + '"]')?.focus()
 }
 onMounted(() => {
   dialog.value.showModal()
-  focus(type === 'order' ? field.value : destructive ? 'back' : type === 'board' ? 'password' : 'ip')
+  focus(isOrder ? 'target' : destructive ? 'back' : type === 'board' ? 'password' : 'ip')
 })
 onBeforeUnmount(() => {
   password.value = ''
@@ -165,18 +251,25 @@ function privateIP(host) {
   const [a, b] = octets.map(Number)
   return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
 }
-async function submit() {
+async function submit(event) {
   if (inactive.value || composing) return
   clearError()
   let path, body
-  if (type === 'order') {
-    const src = f.value.src.trim(),
-      dst = f.value.dst.trim()
-    if (!src || !dst) return warn(!src ? 'src' : 'dst', '请填写起点和终点。')
-    if (src === dst) return warn('dst', '起点和终点不能相同。')
-    if (staleTarget.value) return warn('target', orderHint.value)
+  const planNow = event.submitter?.value === 'plan'
+  if (isOrder) {
+    if (planNow && !canPreview.value) return warn('', orderHint.value)
+    if (!routeReady.value) return warn('', '请从当前地图选择点位。')
     path = 'orders'
-    body = { ...f.value, src, dst }
+    body = {
+      target: assigned.value.id,
+      model: modelOf(assigned.value),
+      priority: f.value.priority,
+      route: {
+        map: stationMap.value,
+        points: selected.value.map(({ name, x, y, yaw, temporary }) => ({ name, x, y, yaw, temporary })),
+        assignments: selected.value.map(({ car: { target, map, model } }) => ({ target, map, model })),
+      },
+    }
   } else if (type === 'add') {
     const host = ip.value.trim()
     if (!privateIP(host)) return warn('ip', '请输入工控机内网 IPv4 地址')
@@ -213,7 +306,18 @@ async function submit() {
             remove: '地址已移除',
           }[type],
     )
-    if (type === 'order' && result.order_id) emit('created', { id: result.order_id, ...body })
+    if (type === 'order' && result.order_id) {
+      const first = body.route.assignments[0]
+      emit('created', {
+        id: result.order_id,
+        ...body,
+        target: first.target,
+        model: first.model,
+        route: { ...body.route, map: first.map },
+        planNow,
+        rev: 1,
+      })
+    }
     emit('close')
   } finally {
     submitting.value = false
@@ -223,7 +327,7 @@ async function submit() {
 <template>
   <dialog
     ref="dialog"
-    :class="{ wide: type === 'order' }"
+    :class="{ order: isOrder }"
     aria-labelledby="form-title"
     @cancel.prevent="close"
     @keydown.esc.stop="escape"
@@ -246,66 +350,24 @@ async function submit() {
       </div>
       <div class="body">
         <fieldset :disabled="submitting">
-          <template v-if="type === 'order'">
-            <div class="pair">
+          <template v-if="isOrder">
+            <div class="order-settings">
               <label>
-                起点
-                <input
-                  name="src"
-                  v-model="f.src"
-                  list="station-names"
-                  maxlength="50"
-                  required
-                  :aria-invalid="invalid === 'src'"
-                  @focus="field = 'src'"
-                  placeholder="输入现场工位"
-                />
-              </label>
-              <button
-                class="swap icon"
-                type="button"
-                title="交换工位"
-                aria-label="交换工位"
-                :disabled="!f.src && !f.dst"
-                @click="swap"
-              >
-                <ArrowLeftRight />
-              </button>
-              <label>
-                终点
-                <input
-                  name="dst"
-                  v-model="f.dst"
-                  list="station-names"
-                  maxlength="50"
-                  required
-                  :aria-invalid="invalid === 'dst'"
-                  @focus="field = 'dst'"
-                  placeholder="输入现场工位"
-                />
-              </label>
-            </div>
-            <datalist id="station-names">
-              <option v-for="name in stationNames" :key="name" :value="name" />
-            </datalist>
-            <div v-if="stationNames.length" class="stations">
-              <span>填入{{ field === 'src' ? '起点' : '终点' }}</span>
-              <button
-                v-for="name in stationNames"
-                :key="name"
-                type="button"
-                :title="name"
-                @click="choose(name)"
-              >
-                {{ name }}
-              </button>
-            </div>
-            <div class="pair">
-              <label>
-                所需车型
-                <select v-model="f.model" @change="changeModel">
-                  <option value="">不限车型</option>
-                  <option v-for="m in models" :value="m.id" :key="m.id">{{ m.name }}</option>
+                工单地图
+                <select
+                  name="target"
+                  v-model="f.target"
+                  :aria-invalid="staleTarget"
+                  :disabled="!!selected.length || pendingPoint || !allowed.length"
+                  :title="selected.length || pendingPoint ? '清空站点并取消选点后可切换地图' : ''"
+                >
+                  <option value="" disabled>
+                    {{ allowed.length ? '选择车辆的当前地图' : '暂无可用地图' }}
+                  </option>
+                  <option v-if="staleTarget" :value="f.target" disabled>{{ f.target }} · 不可用</option>
+                  <option v-for="v in allowed" :key="v.id" :value="v.id">
+                    {{ v.navigation.map || '未加载地图' }} · {{ label(v) }} · {{ v.host }}
+                  </option>
                 </select>
               </label>
               <label>
@@ -317,19 +379,22 @@ async function submit() {
                 </select>
               </label>
             </div>
-            <label>
-              目标车机
-              <select name="target" v-model="f.target" :aria-invalid="staleTarget">
-                <option value="">待匹配</option>
-                <option v-if="staleTarget" :value="f.target" disabled>{{ f.target }} · 不可用</option>
-                <option v-for="v in allowed" :key="v.id" :value="v.id">
-                  {{ label(v) }} · {{ v.id }} · {{ v.host }}
-                </option>
-              </select>
-            </label>
-            <p class="hintbox" v-if="!staleTarget">
+            <RoutePoints
+              v-if="mapReady && mapImage"
+              :key="stationMap"
+              :raster="mapImage"
+              :feed="feed"
+              :base="assigned"
+              :cars="recipients"
+              :stations="suggestions"
+              v-model="selected"
+              v-model:pending="pendingPoint"
+              @update:model-value="clearError"
+            />
+            <p v-else-if="!staleTarget" class="hintbox">
               <Info />
               {{ orderHint }}
+              <button v-if="disconnected" type="button" class="link" @click="reconnect++">重新连接</button>
             </p>
           </template>
           <template v-else-if="type === 'board'">
@@ -390,7 +455,11 @@ async function submit() {
             <p>移除后，中控将停止订阅此地址。车端服务保持运行。</p>
           </template>
           <template v-else>
-            <strong>工单 #{{ item.id }}　{{ item.src }} → {{ item.dst }}</strong>
+            <strong>
+              工单 #{{ item.id }}　{{
+                item.route ? item.route.names.join(' → ') : item.src + ' → ' + item.dst
+              }}
+            </strong>
             <p>撤销后退出队列。此操作不会向车辆发送停车指令。</p>
           </template>
         </fieldset>
@@ -400,15 +469,30 @@ async function submit() {
         {{ !online ? '中控断开，恢复连接后可继续提交。' : error || orderHint }}
       </div>
       <footer>
+        <span v-if="isOrder && mapReady && mapImage" class="summary" role="status">
+          <strong v-if="selected.length">{{ selected.length }} 站</strong>
+          <Info v-else />
+          {{ orderHint }}
+        </span>
         <button name="back" type="button" class="btn" :disabled="submitting" @click="close">返回</button>
         <button
           type="submit"
-          class="btn primary"
-          :class="{ destructive }"
-          :disabled="inactive || (type === 'order' && staleTarget)"
+          class="btn"
+          :class="{ destructive, primary: !isOrder || (routeReady && !canPreview) }"
+          :disabled="inactive || (isOrder && !routeReady)"
         >
           <Check />
           {{ submitting ? '正在提交…' : action[type] }}
+        </button>
+        <button
+          v-if="isOrder"
+          class="btn primary"
+          value="plan"
+          type="submit"
+          :disabled="inactive || !canPreview"
+        >
+          <Route />
+          创建并规划
         </button>
       </footer>
     </form>
@@ -427,8 +511,78 @@ dialog {
   color: inherit;
   box-shadow: 0 18px 70px #0d25434a;
 }
-dialog.wide {
-  width: min(525px, calc(100% - 28px));
+dialog.order {
+  width: min(1260px, calc(100% - 24px));
+}
+.order fieldset {
+  gap: 14px;
+}
+.order .body {
+  padding: 14px 18px;
+}
+.order-settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(152px, 18%);
+  gap: 20px;
+}
+.order-settings label {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  font-size: 14px;
+}
+.order footer {
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 18px;
+}
+.order footer button {
+  padding-inline: 10px;
+}
+.summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #456080;
+  flex: 1 1 300px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.summary strong {
+  color: #1954c9;
+  background: #edf4ff;
+  white-space: nowrap;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+.order select {
+  font-size: 14px;
+}
+@media (max-width: 740px) {
+  .order-settings label {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .order-settings {
+    gap: 8px;
+    grid-template-columns: minmax(0, 1fr) 86px;
+  }
+  .order .body,
+  .order footer {
+    padding: 10px;
+  }
+  .order footer {
+    gap: 5px;
+  }
+  .order footer button {
+    padding-inline: 8px;
+  }
+  .order footer button svg {
+    display: none;
+  }
+  .summary {
+    flex-basis: 100%;
+  }
 }
 dialog::backdrop {
   background: #0f223c72;
@@ -474,34 +628,6 @@ select:focus {
 }
 [aria-invalid='true'] {
   border-color: #d45154;
-}
-.swap {
-  margin-top: 24px;
-  color: var(--blue);
-}
-.stations {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  overflow-y: auto;
-  max-height: 90px;
-  margin-top: -6px;
-  font-size: 12px;
-  color: var(--gray);
-}
-.stations button {
-  background: #f2f6fd;
-  border: 1px solid #d9e5fa;
-  border-radius: 5px;
-  padding: 4px 9px;
-  color: #365d96;
-  overflow-wrap: anywhere;
-  max-width: 100%;
-}
-.stations button:hover {
-  color: var(--blue);
-  border-color: var(--blue);
 }
 .password {
   position: relative;
@@ -574,16 +700,10 @@ strong {
   .form-error {
     padding: 0 16px 12px;
   }
-  .pair {
-    gap: 6px;
-  }
   input,
   select {
     font-size: 16px;
     padding: 0 7px;
-  }
-  .swap {
-    flex: none;
   }
 }
 </style>

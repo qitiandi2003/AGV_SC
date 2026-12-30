@@ -53,7 +53,8 @@ const chassis = computed(() =>
 const blocked = computed(() => nav.value?.phase === 'blocked' && nav.value.running === false)
 const state = computed(() => catalog.value?.state)
 const maps = computed(() => catalog.value?.maps || [])
-const active = computed(() => maps.value.find((m) => m.id === nav.value?.map_id))
+const active = computed(() => maps.value.find((m) => m.id === nav.value?.map_id && fitsVehicle(m)))
+const calibration = computed(() => feed.value?.calibration)
 const map = computed(() =>
   image.value?.boot_id === nav.value?.boot_id && image.value?.map?.id === nav.value?.map_id
     ? image.value?.map
@@ -82,6 +83,7 @@ const navStatus = computed(() => {
   if (s.loading) return '加载地图'
   if (s.planning) return '规划中'
   if (s.running) return s.phase === 'stopping' ? '正在停车' : s.phase === 'preparing' ? '准备启动' : '导航中'
+  if (point.value && !seed.value && !goalMatches.value) return '目标已选'
   if (blocked.value) return '路径受阻'
   if (s.preview_id) return '路径预览'
   return (
@@ -144,12 +146,37 @@ const unavailable = computed(() => {
 const loadBlock = computed(() => unavailable.value || (hold.value ? '该车有未完成工单' : ''))
 const reason = computed(() => loadBlock.value || (locating.value ? '请先停止定位' : ''))
 const pickMode = computed(() => {
-  if (readOnly || props.tab !== 'navigation' || unavailable.value || !map.value) return ''
-  if (seed.value && locating.value) return 'seed'
-  return located.value && !hold.value && !seed.value ? 'goal' : ''
+  if (
+    props.tab !== 'navigation' ||
+    !map.value ||
+    !online.value ||
+    flow.value ||
+    pending.value ||
+    nav.value?.loading ||
+    nav.value?.planning ||
+    nav.value?.running
+  )
+    return ''
+  if (seed.value && locating.value && !readOnly) return 'seed'
+  return !hold.value && !seed.value ? 'goal' : ''
 })
+const goalMatches = computed(
+  () =>
+    !!point.value && ['x', 'y', 'yaw'].every((k) => Math.abs(nav.value?.goal?.[k] - point.value[k]) <= 1e-6),
+)
+const planBlock = computed(() => {
+  if (readOnly) return '当前仅在本页标记。请点击「获取操作权限」后请求规划。'
+  if (unavailable.value) return unavailable.value
+  if (!located.value) return '等待定位可信后即可规划。'
+  if (hold.value) return '该车有未完成工单。'
+  return ''
+})
+function planTarget() {
+  if (pickMode.value !== 'goal' || planBlock.value || !point.value) return
+  if (!request('plan', point.value)) fail('未发出规划请求，请核对连接。')
+}
 function transferTarget() {
-  if (pickMode.value !== 'goal' || !point.value) return
+  if (pickMode.value !== 'goal' || planBlock.value || !point.value) return
   const { boot_id, map_id, execution_id } = nav.value
   emit('target', { key: props.v.key, boot_id, map_id, execution_id, point: { ...point.value } })
 }
@@ -167,6 +194,12 @@ const canStop = computed(
     !catalog.value.pending &&
     ['starting', 'mapping', 'aligning'].includes(state.value.phase),
 )
+let picked = false
+function chooseAsset(id) {
+  if (flow.value || pending.value === 'select_map') return
+  picked = !!id
+  selected.value = id
+}
 let ws,
   retry,
   disposed = false,
@@ -227,10 +260,13 @@ function receive(m) {
       if (flow.value) fail('建图服务已断开，已取消后续操作')
       return
     }
-    if (!maps.value.some((t) => t.id === selected.value))
-      selected.value = maps.value.find((t) => t.id === nav.value?.map_id)?.id || maps.value[0]?.id || ''
+    if (maps.value.length && !maps.value.some((t) => t.id === selected.value)) {
+      picked = false
+      selected.value = maps.value.find((t) => t.id === nav.value?.map_id)?.id || maps.value[0].id
+    }
     if (m.state.phase === 'saved' && prev && prev.phase !== 'saved') {
-      selected.value = m.state.execution_id
+      if (props.tab === 'mapping' && maps.value.some((t) => t.id === m.state.execution_id))
+        chooseAsset(m.state.execution_id)
       toast('车端已保存地图，可在地图资产中查看')
     }
     return
@@ -265,10 +301,11 @@ function receive(m) {
     point.value = null
     if (!s || s.map_id !== nav.value?.map_id) image.value = null
   }
-  if (!nav.value && s?.map_id && maps.value.some((t) => t.id === s.map_id)) selected.value = s.map_id
+  if (!picked && !nav.value && s?.map_id && maps.value.some((t) => t.id === s.map_id))
+    selected.value = s.map_id
   feed.value = m
   if (!locating.value) seed.value = false
-  if (!seed.value && (!located.value || hold.value)) point.value = null
+  if (!seed.value && hold.value) point.value = null
   if (!s) {
     if (flow.value || pending.value) fail('导航连接中断，请重新核对地图和定位状态')
     return
@@ -402,6 +439,7 @@ function advance(s) {
   startLocation()
 }
 function startLocation() {
+  if (calibration.value?.locationBlock) return fail(calibration.value.locationBlock)
   if (!map.value || !fitsVehicle(active.value) || !request('loc_start'))
     return fail('未能发起定位，请核对当前地图与车端连接')
   location.hash = 'navigation'
@@ -410,12 +448,13 @@ function fitsVehicle(asset) {
   return !!chassis.value && asset?.model_id === vehicleModel.value && asset.reference === 'base_footprint'
 }
 function load(id) {
-  if (loadBlock.value || !id || !fitsVehicle(maps.value.find((m) => m.id === id))) return
+  const item = maps.value.find((m) => m.id === id)
+  if (loadBlock.value || !id || !fitsVehicle(item) || item.calibration?.locationBlock) return
   if (id === nav.value.map_id && map.value && !locating.value) return startLocation()
   beginFlow(id)
 }
 function relocate() {
-  if (!map.value || unavailable.value) return
+  if (!map.value || unavailable.value || calibration.value?.locationBlock) return
   if (locating.value) {
     if (
       !window.confirm('结束当前定位，清除旧路径并在「' + current.value + '」上重新全局匹配？请保持车辆静止。')
@@ -468,7 +507,8 @@ function toggleSeed() {
     :reason="loadBlock"
     :locating="locating"
     :conversion="state?.conversion"
-    @select="selected = $event"
+    :locked="!!flow"
+    @select="chooseAsset"
     @load="load"
     @convert="request('mapping.convert', $event)"
   />
@@ -482,7 +522,11 @@ function toggleSeed() {
           </h2>
           <span class="pill" :class="recording ? 'online' : 'pending'">{{ mappingPhase }}</span>
         </div>
-        <MappingCloud :state="state" :frame="cloud" />
+        <MappingCloud
+          :state="state"
+          :frame="cloud"
+          :caption="[chassis, state?.map_name, mappingPhase].filter(Boolean).join(' · ')"
+        />
         <div class="foot">
           前雷达 LAN1 · FAST-LIO2
           <span>{{ recording ? '切换页面不会停止采集' : '车端采集，手动结束保存' }}</span>
@@ -545,7 +589,12 @@ function toggleSeed() {
               开始建图
             </button>
           </template>
-          <a v-if="state?.phase === 'saved'" href="#maps" class="link">
+          <a
+            v-if="state?.phase === 'saved'"
+            href="#maps"
+            class="link"
+            @click="chooseAsset(state.execution_id)"
+          >
             <FileCheck2 />
             查看已保存地图
           </a>
@@ -585,9 +634,19 @@ function toggleSeed() {
         />
         <div class="foot">
           <b>{{ current }}</b>
-          <span v-if="pickMode === 'goal' && point">
-            目标 X {{ fmt(point.x, 2, ' m') }} · Y {{ fmt(point.y, 2, ' m') }} · {{ angles(point) }}
-          </span>
+          <template v-if="point && !seed && !nav?.running">
+            <button class="link" :disabled="!!pending || nav?.planning" @click="point = null">
+              清除选点
+            </button>
+            <button v-if="!readOnly" class="btn primary" :disabled="!!planBlock" @click="planTarget">
+              <Navigation />
+              {{ nav?.planning || pending === 'plan' ? '规划中…' : '请求车端规划' }}
+            </button>
+            <span v-if="planBlock">{{ planBlock }}</span>
+            <span v-else-if="goalMatches && !nav?.preview_id && nav?.goal?.message" role="status">
+              {{ nav.goal.message }}
+            </span>
+          </template>
           <span v-else-if="nav?.running">剩余 {{ fmt(nav.remaining, 2, ' m') }}</span>
           <span v-else-if="nav?.preview_id">路径 {{ fmt(nav.length, 2, ' m') }}</span>
           <span v-else>{{ map ? fmt(map.resolution * 100, 1, ' cm / 格') : '尚无栅格' }}</span>
@@ -627,11 +686,13 @@ function toggleSeed() {
           <div class="stats">
             <div>
               匹配率
-              <b>{{ fmt(Number.isFinite(loc.fitness) ? 100 * loc.fitness : null, 1, ' %') }}</b>
+              <b>
+                {{ fmt(loc.pairs !== 0 && Number.isFinite(loc.fitness) ? 100 * loc.fitness : null, 1, ' %') }}
+              </b>
             </div>
             <div>
               匹配残差
-              <b>{{ fmt(Number.isFinite(loc.rmse) ? 100 * loc.rmse : null, 2, ' cm') }}</b>
+              <b>{{ fmt(loc.pairs !== 0 && Number.isFinite(loc.rmse) ? 100 * loc.rmse : null, 2, ' cm') }}</b>
             </div>
             <div>
               对应点
@@ -650,7 +711,8 @@ function toggleSeed() {
             <button
               class="btn"
               :class="{ primary: !located }"
-              :disabled="!!unavailable || !map || !fitsVehicle(active)"
+              :disabled="!!unavailable || !map || !fitsVehicle(active) || !!calibration?.locationBlock"
+              :title="calibration?.locationBlock || undefined"
               @click="relocate"
             >
               <LocateFixed />
@@ -686,14 +748,12 @@ function toggleSeed() {
             </button>
           </template>
           <p v-if="loc.ambiguous">存在多个相似位置。请核对现场环境后手动指定初始位姿。</p>
-          <div
-            v-if="vehicleModel === 'wheeltec_4ws' && active && active.calibrated !== true"
-            class="warnline"
+          <button
+            v-if="!readOnly && pickMode === 'goal' && point"
+            class="btn"
+            :disabled="!!planBlock"
+            @click="transferTarget"
           >
-            <TriangleAlert />
-            外参未完成实车标定，可定位和规划，自动起步已锁定。
-          </div>
-          <button v-if="pickMode === 'goal' && point" class="btn primary" @click="transferTarget">
             <Navigation />
             带入目标并前往调度
             <ArrowRight />

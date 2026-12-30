@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { CircuitBoard, ExternalLink, Gamepad2, Map, Monitor, Route, X } from '@lucide/vue'
-import { online, readOnly, toast } from './store'
+import { online, admin, toast } from './store'
 
 const props = defineProps({ v: Object, active: Boolean })
 const pages = [
@@ -31,7 +31,7 @@ const reason = computed(() => {
   if (v.catalog.model.live === false || v.bench || v.detail?.simulation) return '未接入实车通道'
   return ''
 })
-const registered = computed(() => !readOnly && !!chassis.value && props.v?.navigation?.enabled === true)
+const registered = computed(() => admin && !!chassis.value && props.v?.navigation?.enabled === true)
 const session = computed(() => {
   const v = props.v
   if (!registered.value || reason.value) return null

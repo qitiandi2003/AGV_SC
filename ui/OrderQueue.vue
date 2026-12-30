@@ -1,11 +1,11 @@
 <script setup>
 import { computed, ref, watch, nextTick } from 'vue'
-import { ClipboardList, Inbox, Search, ArrowRight, ChevronDown, ListFilter } from '@lucide/vue'
+import { Inbox, Search, ArrowRight, ChevronDown, ListFilter } from '@lucide/vue'
 import { orders, vehicles, online, readOnly, busy, stamp, label, modelName } from './store'
 const props = defineProps({ recent: Number })
 const filter = defineModel('filter', { required: true })
 const query = defineModel('query', { required: true })
-const emit = defineEmits(['dispatch', 'cancel', 'events', 'vehicle', 'create'])
+const emit = defineEmits(['dispatch', 'cancel', 'events', 'vehicle'])
 const expanded = ref(null)
 const status = (j) => (j.cancelled ? 'closed' : j.done ? 'done' : j.run?.state || 'ready')
 const filters = [
@@ -13,7 +13,7 @@ const filters = [
   ['open', '待处理', (j) => !j.cancelled && !j.done],
   ['review', '待复核', (j) => status(j) === 'review' || status(j) === 'pickup_done'],
   ['running', '执行中', (j) => status(j) === 'running'],
-  ['done', '已到终点', (j) => j.done],
+  ['done', '已完成', (j) => j.done],
   ['closed', '已撤销', (j) => !!j.cancelled],
 ]
 const serial = (j) => j.run?.serial || j.target || j.candidate
@@ -35,6 +35,11 @@ const searched = computed(() => {
         '#' + j.id,
         j.src,
         j.dst,
+        j.route?.mapName,
+        j.route?.names.join(' '),
+        j.route?.assignments
+          ?.map((a) => [a.target, modelName(a.model), fleet.value.get(a.target)?.host].join(' '))
+          .join(' '),
         j.reason,
         j.model,
         modelName(j.model),
@@ -60,6 +65,7 @@ function block(j) {
   const v = assigned(j)
   if (!v || !v.navigation?.enabled) return '等待车机及导航通道匹配'
   if (v.navigation.active && v.navigation.active !== j.id) return '该车正在处理另一张工单'
+  if (j.route && !j.run && v.navigation.mapId !== j.route.map) return '请先加载工单绑定的地图'
   return ''
 }
 watch(
@@ -75,25 +81,20 @@ watch(
 <template>
   <section class="panel queue">
     <div class="title">
-      <h2>
-        <ClipboardList />
-        运输工单
-        <span>{{ rows.length }} / {{ orders.length }}</span>
-      </h2>
+      <div class="filters" role="group" aria-label="工单状态">
+        <button v-for="t in tabs" :key="t.id" :aria-pressed="filter === t.id" @click="filter = t.id">
+          {{ t.name }}
+          <small>{{ t.items.length }}</small>
+        </button>
+      </div>
       <div class="search">
         <Search />
-        <input aria-label="搜索工单" v-model="query" type="search" placeholder="编号、工位、车机或状态" />
+        <input aria-label="搜索工单" v-model="query" type="search" placeholder="搜索单号、工位、车辆或状态" />
       </div>
-    </div>
-    <div class="filters" role="group" aria-label="工单状态">
-      <button v-for="t in tabs" :key="t.id" :aria-pressed="filter === t.id" @click="filter = t.id">
-        {{ t.name }}
-        <small>{{ t.items.length }}</small>
-      </button>
     </div>
     <div class="heading" aria-hidden="true">
       <span>编号与优先级</span>
-      <span>起点与终点</span>
+      <span>运输路线</span>
       <span>执行车辆</span>
       <span>当前状态</span>
       <span>操作</span>
@@ -105,14 +106,29 @@ watch(
           <small :class="['level', 'p' + j.priority]">{{ ['', '低', '普通', '紧急'][j.priority] }}</small>
         </div>
         <div class="path">
-          <strong>{{ j.src }}</strong>
-          <ArrowRight />
-          <strong>{{ j.dst }}</strong>
+          <template v-if="j.route">
+            <div class="itinerary">
+              <strong>
+                {{ j.route.names.length <= 3 ? j.route.names.join(' → ') : j.src + ' → … → ' + j.dst }}
+              </strong>
+              <small>
+                已到 {{ j.route.completed }}/{{ j.route.names.length }} 站 · {{ j.route.mapName }}
+              </small>
+              <span v-if="!j.cancelled && !j.done && j.route.names.length > 1">
+                第 {{ j.route.completed + 1 }} 站 · {{ j.route.names[j.route.completed] }}
+              </span>
+            </div>
+          </template>
+          <template v-else>
+            <strong>{{ j.src }}</strong>
+            <ArrowRight />
+            <strong>{{ j.dst }}</strong>
+          </template>
         </div>
         <div class="car-info">
           <template v-if="serial(j)">
             <span>
-              {{ j.run ? '执行' : j.target ? '指定' : '推荐' }} ·
+              {{ !j.target && !j.run ? '推荐 · ' : '' }}
               {{ assigned(j) ? label(assigned(j)) : j.model ? modelName(j.model) : '待连接' }}
             </span>
             <button
@@ -121,7 +137,7 @@ watch(
               title="查看车辆详情"
               @click="emit('vehicle', assigned(j))"
             >
-              {{ serial(j) }}
+              {{ assigned(j).host || serial(j) }}
             </button>
             <span v-else class="mono">{{ serial(j) }}</span>
           </template>
@@ -140,11 +156,13 @@ watch(
               @click="emit('dispatch', j)"
             >
               {{
-                ['review', 'pickup_done'].includes(j.run?.state)
-                  ? '复核'
-                  : j.run?.state === 'running'
-                    ? '查看'
-                    : '调度'
+                j.route && !['review', 'running'].includes(j.run?.state)
+                  ? '规划调度'
+                  : ['review', 'pickup_done'].includes(j.run?.state)
+                    ? '复核'
+                    : j.run?.state === 'running'
+                      ? '查看'
+                      : '调度'
               }}
             </button>
             <button
@@ -168,14 +186,30 @@ watch(
       </div>
       <div class="extra" v-if="expanded === j.id">
         <span>登记于 {{ stamp(j.created) }}</span>
-        <span>车型要求　{{ j.model ? modelName(j.model) : '不限' }}</span>
-        <span v-if="j.run?.map">地图 ID　{{ j.run.map }}</span>
+        <span v-if="serial(j)">车机 ID　{{ serial(j) }}</span>
+        <span v-else>车型要求　{{ j.model ? modelName(j.model) : '不限' }}</span>
+        <span v-if="j.route || j.run?.map">地图 ID　{{ j.route?.map || j.run.map }}</span>
+        <div v-if="j.route" class="stops">
+          <span
+            v-for="(name, i) in j.route.names"
+            :key="name"
+            :class="{ past: i < j.route.completed, next: i === j.route.completed && !j.cancelled }"
+          >
+            {{ i + 1 }} · {{ name }}{{ i < j.route.completed ? ' ✓' : '' }}
+            <template v-if="j.route.assignments">
+              · {{ modelName(j.route.assignments[i].model) }} ·
+              {{ fleet.get(j.route.assignments[i].target)?.host || j.route.assignments[i].target }}
+            </template>
+          </span>
+        </div>
         <b v-if="!j.cancelled && !j.done">
           {{
             block(j) ||
-            (j.run?.state === 'pickup_done'
-              ? '请先核对现场交接，再规划至终点'
-              : j.run?.reason || '在实车调度中复核工位并请求规划')
+            (j.route
+              ? j.run?.reason || '规划调度将请求当前站路径，确认后才会行驶'
+              : j.run?.state === 'pickup_done'
+                ? '请先核对现场交接，再规划至终点'
+                : j.run?.reason || '在实车调度中复核工位并请求规划')
           }}
         </b>
         <button class="link" @click="emit('events', j)">相关事件</button>
@@ -185,11 +219,11 @@ watch(
       <component :is="orders.length ? ListFilter : Inbox" />
       {{ orders.length ? '没有符合条件的工单' : '暂无工单' }}
       <button v-if="orders.length" class="link" @click="clear">清除筛选</button>
-      <button v-else-if="!readOnly" class="link" :disabled="!online" @click="emit('create')">
-        登记第一张工单
-      </button>
+      <span v-else-if="!readOnly">点击「新建工单」，在地图上按顺序添加站点。</span>
     </div>
-    <div class="note">按优先级和登记时间排序。登记后需复核两段路径，车辆到达终点后请现场核对交接。</div>
+    <div v-if="rows.length" class="note">
+      优先级高的工单先执行，同级按单号排序。规划后需复核路线并确认启动。
+    </div>
   </section>
 </template>
 <style scoped>
@@ -218,7 +252,6 @@ watch(
   gap: 10px;
 }
 .filters {
-  padding: 12px 20px;
   gap: 5px;
 }
 .filters button {
@@ -241,10 +274,9 @@ watch(
 .row,
 .heading {
   display: grid;
-  grid-template-columns: minmax(110px, 0.65fr) minmax(155px, 1.7fr) minmax(145px, 1.1fr) minmax(
-      154px,
-      1fr
-    ) 168px;
+  grid-template-columns:
+    minmax(110px, 0.65fr) minmax(155px, 1.7fr) minmax(145px, 1.1fr) minmax(154px, 1fr)
+    204px;
   align-items: center;
   gap: 15px;
   padding: 17px 21px;
@@ -287,12 +319,43 @@ article {
 .path svg {
   color: #7189ae;
 }
+.itinerary {
+  display: grid;
+  gap: 4px;
+}
+.itinerary small {
+  color: var(--gray);
+}
+.itinerary span {
+  color: #1c57bf;
+  font-size: 13px;
+}
+.stops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+}
+.stops span {
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: #e7edf5;
+}
+.stops .past {
+  background: #daf5e9;
+  color: #09724e;
+}
+.stops .next {
+  background: #215fe5;
+  color: white;
+}
 .car-info {
   display: grid;
   justify-items: start;
   gap: 4px;
-  font-size: 13px;
-  color: #425d7d;
+  font-size: 14px;
+  font-weight: 550;
+  color: #1d3657;
 }
 .mono {
   font-size: 13px;
@@ -377,8 +440,8 @@ article {
   .actions {
     grid-area: 3/2;
   }
-  .filters {
-    padding: 9px 12px;
+  .title {
+    padding-inline: 12px;
   }
   .filters button {
     padding: 7px 9px;
@@ -387,6 +450,14 @@ article {
 @media (max-width: 520px) {
   .title .search {
     width: 100%;
+  }
+  .filters {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+  }
+  .filters button {
+    white-space: nowrap;
   }
   .filters button {
     font-size: 13px;

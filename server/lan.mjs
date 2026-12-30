@@ -53,7 +53,7 @@ export function serveLan(config, port, handler, upgrade) {
       console.error('局域网监听失败', e.code)
       close()
     })
-    server.listen(port, next, () => console.log('局域网只读 http://' + next + ':' + port + '/'))
+    server.listen(port, next, () => console.log('局域网中控 http://' + next + ':' + port + '/'))
   }
   refresh()
   const timer = setInterval(refresh, 5000)

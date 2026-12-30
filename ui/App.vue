@@ -24,6 +24,8 @@ import {
   data,
   connect,
   readOnly,
+  role,
+  admin,
   vehicles,
   models,
   orders,
@@ -42,7 +44,10 @@ import OrderQueue from './OrderQueue.vue'
 import EventLog from './EventLog.vue'
 import Forms from './Forms.vue'
 import Dispatch from './Dispatch.vue'
+import FleetDispatch from './FleetDispatch.vue'
 import MapCenter from './MapCenter.vue'
+import OperatorAccess from './OperatorAccess.vue'
+import SystemFullscreen from './SystemFullscreen.vue'
 const mapRoutes = ['maps', 'mapping', 'navigation']
 const currentTab = () => {
   const path = location.hash.slice(1).split('?')[0]
@@ -50,6 +55,7 @@ const currentTab = () => {
 }
 const mapTab = ref(currentTab())
 const dispatchId = ref(0)
+const planRequest = ref(null)
 const navTarget = ref(null)
 function dispatchTarget(draft) {
   navTarget.value = draft
@@ -66,6 +72,14 @@ const dispatchCar = computed(() =>
 )
 const chosen = computed(() => vehicles.value.find((v) => v.key === key.value))
 const owning = ref(false)
+const multiCar = ref(false)
+function showFleetDispatch() {
+  if (owning.value) return
+  dispatchId.value = 0
+  navTarget.value = planRequest.value = null
+  multiCar.value = true
+  location.hash = 'dispatch'
+}
 const leaving = ref('')
 const recent = ref(null)
 const orderQuery = ref('')
@@ -85,6 +99,7 @@ function created(j) {
   recent.value = j.id
   filter.value = 'all'
   orderQuery.value = ''
+  if (j.planNow) return dispatch(j)
   const v = dispatchCar.value
   if (
     page.value[0] === 'dispatch' &&
@@ -118,6 +133,9 @@ function dispatch(j) {
     return toast('车机匹配或任务已变化，请重新核对队列')
   jump('dispatch', car)
   dispatchId.value = j.id
+  multiCar.value = multiCar.value || new Set(j.route?.assignments?.map((a) => a.target)).size > 1
+  if (j.route && !['running', 'review'].includes(j.run?.state))
+    planRequest.value = { id: j.id, rev: j.rev, map: j.route.map, serial: car.id, at: performance.now() }
 }
 function openSection(e, id) {
   if (owning.value && id !== 'dispatch') {
@@ -128,6 +146,8 @@ function openSection(e, id) {
   if (page.value[0] === 'fleet' && id === 'fleet') resetFleet()
   if (page.value[0] === 'fleet' && ['maps', 'dispatch'].includes(id) && selected.value)
     key.value = selected.value.key
+  if (id === 'dispatch' && page.value[0] !== id && dispatchCars.value.length > 1 && dispatchCar.value)
+    multiCar.value = true
   if (page.value[0] === 'events' && id === 'events') clearEventFilters()
 }
 function leaveDispatch() {
@@ -181,7 +201,9 @@ watch(
   vehicles,
   (cars) => {
     if (!key.value && cars.length) key.value = cars[0].key
+    const direct = location.hash === '#dispatch'
     applyLink()
+    if (direct && dispatchCars.value.length > 1 && dispatchCar.value) multiCar.value = true
   },
   { once: true },
 )
@@ -197,7 +219,9 @@ function nav() {
   if (data.value) applyLink()
   page.value = route()
   if (page.value[0] !== 'dispatch') {
+    multiCar.value = false
     dispatchId.value = 0
+    planRequest.value = null
     navTarget.value = null
     owning.value = false
     leaving.value = ''
@@ -287,6 +311,7 @@ function select(v) {
   location.hash = 'fleet'
 }
 function open(type, item) {
+  if (type === 'order' && page.value[0] === 'orders') item = { vehicle: dispatchCar.value }
   if (
     type === 'order' &&
     !item &&
@@ -360,27 +385,48 @@ async function reconnect(v) {
     </nav>
     <div class="live" :class="{ lost: !online }">
       <i></i>
-      {{ online ? (readOnly ? '局域网只读' : '中控在线') : '中控断开' }}
+      {{ online ? (readOnly ? '局域网只读' : admin ? '中控在线' : '已授权操作') : '中控断开' }}
       <b>{{ time(now) }}</b>
+      <SystemFullscreen />
     </div>
   </header>
-  <main v-if="data">
+  <main v-if="data" :class="{ 'fleet-map': multiCar && page[0] === 'dispatch' }">
     <div class="bar">
       <div>
         <h1>{{ page[1] }}</h1>
         <span class="caption">
           <Network />
-          <a v-if="data.lanUrl && !readOnly" :href="data.lanUrl" target="_blank" rel="noopener">
-            局域网查看 · {{ data.lanUrl }}
+          <a v-if="data.lanUrl && admin" :href="data.lanUrl" target="_blank" rel="noopener">
+            局域网 · {{ data.lanUrl }}
           </a>
           <template v-else>局域网自动发现 · {{ data.discovery }}</template>
         </span>
+        <OperatorAccess
+          v-if="data.lanUrl || role !== 'admin'"
+          :active="owning || !!dispatchCar?.navigation?.running"
+        />
       </div>
       <div v-if="['dispatch', 'maps'].includes(page[0])" class="actions vehicle-pick">
-        <button v-if="dispatchCar" class="link go-back" @click="select(dispatchCar)" :disabled="owning">
+        <button
+          v-if="page[0] === 'dispatch' && (dispatchCars.length > 1 || multiCar)"
+          class="btn"
+          :aria-pressed="multiCar"
+          :disabled="owning"
+          @click="multiCar ? (multiCar = false) : showFleetDispatch()"
+        >
+          <Truck />
+          {{ multiCar ? '单车工作台' : '多车调度' }}
+        </button>
+        <button
+          v-if="dispatchCar && !multiCar"
+          class="link go-back"
+          @click="select(dispatchCar)"
+          :disabled="owning"
+        >
           车辆详情
         </button>
         <select
+          v-if="!multiCar"
           :value="dispatchCar?.key || ''"
           aria-label="调度车辆"
           :disabled="owning || dispatchCar?.navigation?.running || !dispatchCars.length"
@@ -391,6 +437,10 @@ async function reconnect(v) {
         </select>
       </div>
       <div v-else-if="!readOnly" class="actions">
+        <button v-if="page[0] === 'orders' && dispatchCars.length > 1" class="btn" @click="showFleetDispatch">
+          <Truck />
+          多车调度
+        </button>
         <a
           v-if="page[0] === 'fleet' && selected?.navigation?.enabled"
           class="btn"
@@ -400,12 +450,12 @@ async function reconnect(v) {
           <Route />
           实车调度
         </a>
-        <a v-if="['events', 'orders'].includes(page[0])" class="btn" href="/api/v1/export" download>
+        <a v-if="admin && ['events', 'orders'].includes(page[0])" class="btn" href="/api/v1/export" download>
           <Download />
           导出记录
         </a>
         <button
-          v-if="['fleet', 'adapters'].includes(page[0])"
+          v-if="admin && ['fleet', 'adapters'].includes(page[0])"
           class="btn"
           :disabled="!online"
           @click="open('add')"
@@ -434,7 +484,10 @@ async function reconnect(v) {
       <button class="btn" @click="leaving = ''">留在调度</button>
       <button class="btn" @click="leaveDispatch">离开并中断导航</button>
     </div>
-    <div v-if="['dispatch', 'maps'].includes(page[0]) && !dispatchCar" class="panel empty choose">
+    <div
+      v-if="['dispatch', 'maps'].includes(page[0]) && !dispatchCar && !multiCar"
+      class="panel empty choose"
+    >
       <Truck />
       <strong>{{ chosen ? label(chosen) + ' 尚未接入导航' : '请选择已接入导航的车辆' }}</strong>
       <span>{{ chosen ? chosen.host + ' · ' : '' }}当前未选择可用的导航通道</span>
@@ -453,11 +506,24 @@ async function reconnect(v) {
       />
     </template>
     <template v-if="page[0] === 'dispatch'">
+      <FleetDispatch
+        v-if="multiCar"
+        :cars="dispatchCars"
+        :order-id="dispatchId"
+        :initial-key="key"
+        @focus-car="key = $event"
+        @create="open('order', $event)"
+        :plan-request="planRequest"
+        @plan-consumed="planRequest = null"
+        @owning="owning = $event"
+      />
       <Dispatch
-        v-if="dispatchCar"
+        v-else-if="dispatchCar"
         :key="dispatchCar.key"
         :v="dispatchCar"
         :initial-order="dispatchId"
+        :plan-request="planRequest"
+        @plan-consumed="planRequest = null"
         :initial-target="navTarget"
         @consumed="navTarget = null"
         @owning="owning = $event"
@@ -587,7 +653,7 @@ async function reconnect(v) {
                 <th>网关上报车型</th>
                 <th>接入状态</th>
                 <th>来源</th>
-                <th v-if="!readOnly">操作</th>
+                <th v-if="admin">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -604,7 +670,7 @@ async function reconnect(v) {
                   </span>
                 </td>
                 <td data-label="来源">{{ v.origin }}</td>
-                <td data-label="操作" v-if="!readOnly">
+                <td data-label="操作" v-if="admin">
                   <div class="adapter-buttons">
                     <button class="link" @click="jump('events', v)">事件</button>
                     <button
@@ -711,7 +777,6 @@ async function reconnect(v) {
       @dispatch="dispatch"
       @cancel="open('cancel', $event)"
       @events="orderEvents"
-      @create="open('order')"
       @vehicle="select"
     />
     <EventLog

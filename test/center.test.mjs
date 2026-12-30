@@ -86,6 +86,28 @@ test('空库无车、无工单，不向未适配设备分配任务', () => {
     c.close()
   }
 })
+test('同车型工单优先匹配可执行车，静态标定车可接入规划预览', () => {
+  const c = new Center(opts)
+  try {
+    c.write('/orders', { request_id: 'plan', boot_id: c.boot, priority: 2, src: 'A', dst: 'B', model: t280 })
+    const add = (id, calibration) =>
+      c.connections.set(id, {
+        config: {},
+        view: () => ({ id, online: true, status: 'online', catalog: { model: m, busy: false } }),
+        nav: { summary: () => ({ online: true, calibration }) },
+      })
+    const order = () => c.snapshot().orders[0]
+    add('preview', { startBlock: '静态地面标定' })
+    assert.equal(order().candidate, 'preview')
+    assert.equal(order().reason, '仅可规划路径')
+    add('full', { startBlock: '' })
+    assert.equal(order().candidate, 'full')
+    assert.equal(order().reason, '待调度')
+  } finally {
+    c.connections.clear()
+    c.close()
+  }
+})
 test('车型、启动号、IP 不能用作车机 ID，允许未选车型', () => {
   for (const bad of [t280, 'session', '', null, '192.168.31.134', 'unknown'])
     assert.equal(parseCatalog({ ...f, device_id: bad }).id, null)

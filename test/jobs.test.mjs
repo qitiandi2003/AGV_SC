@@ -5,6 +5,50 @@ import { Jobs } from '../server/jobs.mjs'
 
 const a = { name: '取货', x: 2, y: 3, yaw: 0 }
 const b = { name: '送达', x: 4, y: 5, yaw: 1 }
+const via = { name: '中转', x: 3, y: 4, yaw: -1 }
+test('同一工单在轮趣、松灵、轮趣间逐站交接，失败和过期回执保留当前站', (t) => {
+  const { db, jobs, add, rev } = setup(t)
+  db.exec('ALTER TABLE orders ADD COLUMN priority INTEGER DEFAULT 2')
+  const wheel = { target: 'wheel', model: 'wheeltec_4ws', map: 'map-wheel', mapName: '轮趣图' }
+  const tracer = { target: 'tracer', model: 'agilex_tracer_2', map: 'map-tracer', mapName: '松灵图' }
+  const id = add(wheel.model, wheel.target)
+  for (const p of [a, b, via]) jobs.save(wheel.target, wheel.map, p)
+  jobs.transaction(() =>
+    jobs.bindRoute(id, wheel.target, wheel.map, wheel.mapName, [a, via, b], [wheel, tracer, wheel]),
+  )
+  function start(j) {
+    return jobs.begin(j.target, j.map, id, rev(id), j.model)
+  }
+  function finish(j, ok) {
+    return jobs.finish(j.target, ok, { id, rev: rev(id) })
+  }
+  assert.throws(() => start(tracer), { status: 409 })
+  assert.equal(start(wheel).name, a.name)
+  finish(wheel, true)
+  assert.equal(jobs.active(wheel.target), null)
+  assert.equal(jobs.firstRoute(tracer.target, tracer.map), id)
+  assert.throws(() => jobs.remove(wheel.target, wheel.map, via.name), { status: 409 })
+  assert.throws(() => start(wheel), { status: 409 })
+  assert.throws(() => start({ ...tracer, map: wheel.map }), { status: 409 })
+  assert.throws(() => start({ ...tracer, model: wheel.model }), { status: 409 })
+  assert.equal(start(tracer).name, via.name)
+  finish(tracer, false)
+  assert.equal(jobs.route(id).completed, 1)
+  assert.equal(jobs.get(id).state, 'review')
+  jobs.review(tracer.target, id, rev(id))
+  const restored = new Jobs(db)
+  assert.equal(restored.route(id).current.assigned.target, tracer.target)
+  assert.equal(start(tracer).yaw, via.yaw)
+  finish(tracer, true)
+  assert.equal(start(wheel).name, b.name)
+  assert.equal(jobs.finish(wheel.target, true, { id, rev: 2 }), false)
+  assert.equal(jobs.route(id).completed, 2)
+  assert.equal(finish(wheel, true), true)
+  assert.equal(jobs.route(id).completed, 3)
+  assert.equal(jobs.get(id).state, 'done')
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM orders').get().n, 1)
+  jobs.remove(wheel.target, wheel.map, via.name)
+})
 function setup(t) {
   const db = new DatabaseSync(':memory:')
   t.after(() => db.close())
@@ -29,6 +73,48 @@ function setup(t) {
     })
   return { jobs, db, add, rev, cancel }
 }
+test('多点工单逐站停稳推进，异常恢复后重试原站，重复回执不能跨站', (t) => {
+  const { jobs, db, add, rev } = setup(t)
+  const id = add('wheeltec_4ws', 'car')
+  for (const point of [a, via, b]) jobs.save('car', 'map', point)
+  jobs.transaction(() => jobs.bindRoute(id, 'car', 'map', '厂房', [a, via, b]))
+  assert.throws(() => jobs.target('car', 'other', id, 1), { status: 409 })
+  assert.throws(() => jobs.target('other', 'map', id, 1), { status: 409 })
+  assert.throws(() => jobs.remove('car', 'map', via.name), { status: 409 })
+  assert.equal(jobs.begin('car', 'map', id, 1).name, a.name)
+  assert.equal(jobs.finish('car', true, { id, rev: 2 }), true)
+  assert.equal(jobs.route(id).completed, 1)
+  assert.equal(jobs.begin('car', 'map', id, 3).name, via.name)
+  assert.equal(jobs.finish('car', true, { id, rev: 2 }), false)
+  const restored = new Jobs(db)
+  assert.equal(restored.get(id).state, 'review')
+  assert.equal(restored.route(id).completed, 1)
+  restored.review('car', id, rev(id))
+  assert.equal(restored.begin('car', 'map', id, rev(id)).name, via.name)
+  restored.finish('car', true, { id, rev: rev(id) })
+  assert.equal(restored.active('car'), id)
+  assert.equal(restored.begin('car', 'map', id, rev(id)).name, b.name)
+  restored.finish('car', true, { id, rev: rev(id) })
+  assert.equal(restored.route(id).completed, 3)
+  assert.equal(restored.get(id).state, 'done')
+  assert.equal(restored.active('car'), null)
+  restored.remove('car', 'map', via.name)
+})
+test('点位工单拒绝篡改和重复，单站到达即完成，撤销释放点位', (t) => {
+  const { jobs, add, cancel } = setup(t)
+  const id = add('wheeltec_4ws', 'car')
+  jobs.save('car', 'map', a)
+  const bind = (id, points) => jobs.transaction(() => jobs.bindRoute(id, 'car', 'map', '工厂', points))
+  for (const p of [[], [a, a], [b], [{ ...a, yaw: 0.3 }]]) assert.throws(() => bind(id, p))
+  bind(id, [a])
+  jobs.begin('car', 'map', id, 1)
+  jobs.finish('car', true, { id, rev: 2 })
+  assert.equal(jobs.get(id).state, 'done')
+  const other = add('wheeltec_4ws', 'car')
+  bind(other, [a])
+  cancel(other, 1)
+  jobs.remove('car', 'map', a.name)
+})
 test('工位按车机和地图隔离，重复写入不能覆盖已有坐标', (t) => {
   const { jobs: j, add } = setup(t)
   const id = add()

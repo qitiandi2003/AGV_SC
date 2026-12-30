@@ -155,7 +155,10 @@ export class Mapping {
     send(client, {
       type: 'mapping',
       state: this.state || null,
-      maps: this.catalog?.maps || [],
+      maps: (this.catalog?.maps || []).map((map) => {
+        const calibration = this.nav.calibration?.(map)
+        return calibration ? { ...map, calibration } : map
+      }),
       note: this.note,
       pending: !!this.pending,
     })
@@ -238,7 +241,8 @@ export class Mapping {
     )
     this.ws.send(JSON.stringify(packet))
   }
-  async preview(query) {
+  async preview(query, signal) {
+    signal?.throwIfAborted()
     const id = query.get('id'),
       version = query.get('version'),
       kind = query.get('kind')
@@ -257,37 +261,41 @@ export class Mapping {
     const session = this.state.execution_id
     const ws = this.socket(path)
     this.inflight.add(ws)
-    try {
-      const b = await new Promise((resolve, reject) => {
-        const fail = () => reject(new Problem(503, 'PREVIEW', '车端暂时无法提供该预览'))
-        const timer = setTimeout(() => {
-          ws.terminate()
-          fail()
-        }, 13000)
-        ws.once('error', fail)
-        ws.once('close', () => {
-          clearTimeout(timer)
-          fail()
-        })
-        ws.once('message', (data, binary) => (binary ? resolve(data) : fail()))
-      })
-      check(
-        this.available &&
-          this.nav.trusted() &&
-          this.state.execution_id === session &&
-          this.catalog?.maps.some((m) => m.id === id && (!grid || m.grid?.version === version)),
-        '地图已更新',
-        409,
-      )
-      check(
-        grid ? b.subarray(0, 8).toString('hex') === '89504e470d0a1a0a' : checkCloud(b, true),
-        '车端返回了无效预览',
-        502,
-      )
-      return { body: grid ? b : b.subarray(0, -4), type: grid ? 'image/png' : 'application/octet-stream' }
-    } finally {
-      this.inflight.delete(ws)
-      ws.terminate()
-    }
+    const b = await new Promise((resolve, reject) => {
+      const finish = (data) => {
+        // Free the slot synchronously. Closing a connecting WebSocket may emit
+        // a late error and close, so keep both handlers and settle only once.
+        if (!this.inflight.delete(ws)) return
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', cancel)
+        ws.off('message', receive)
+        if (ws.readyState < WebSocket.CLOSING) ws.terminate()
+        if (signal?.aborted) reject(signal.reason)
+        else if (data) resolve(data)
+        else reject(new Problem(503, 'PREVIEW', '车端暂时无法提供该预览'))
+      }
+      const cancel = () => finish()
+      const receive = (data, binary) => finish(binary ? data : null)
+      const timer = setTimeout(cancel, 13000)
+      ws.once('error', cancel)
+      ws.once('close', cancel)
+      ws.once('message', receive)
+      signal?.addEventListener('abort', cancel, { once: true })
+    })
+    signal?.throwIfAborted()
+    check(
+      this.available &&
+        this.nav.trusted() &&
+        this.state.execution_id === session &&
+        this.catalog?.maps.some((m) => m.id === id && (!grid || m.grid?.version === version)),
+      '地图已更新',
+      409,
+    )
+    check(
+      grid ? b.subarray(0, 8).toString('hex') === '89504e470d0a1a0a' : checkCloud(b, true),
+      '车端返回了无效预览',
+      502,
+    )
+    return { body: grid ? b : b.subarray(0, -4), type: grid ? 'image/png' : 'application/octet-stream' }
   }
 }

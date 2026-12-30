@@ -247,7 +247,8 @@ for (const [why, change] of [
   })
 
 test('T280 两程分别预览并确认，收到车端执行与停稳回执后才完成', (t) => {
-  const { plan, start, terminal, jobs, order, upstream, command } = setup(t)
+  const { nav, plan, start, terminal, jobs, order, upstream, command } = setup(t)
+  assert.equal(nav.summary().calibrated, true)
   plan()
   assert.equal(jobs.active(serial), null)
   start()
@@ -269,6 +270,98 @@ test('T280 两程分别预览并确认，收到车端执行与停稳回执后才
   assert.deepEqual(
     upstream.sent.map((p) => p.op),
     ['plan', 'nav_start', 'heartbeat', 'plan', 'nav_start'],
+  )
+})
+for (const [name, fields, expected, reason] of [
+  ['仅静态地面校正', { calibration_source: 'static_floor', calibrated: false }, false, /地面/],
+  ['地图未上报标定字段', {}, null, /标定/],
+  ['静态地面校正与完成标志冲突', { calibration_source: 'static_floor', calibrated: true }, undefined, /.+/],
+]) {
+  test('T280 预览后重新核对当前地图，拒绝启动 · ' + name, (t) => {
+    const { nav, state, plan, start, jobs, upstream } = setup(t)
+    plan()
+    const current = { id: map, model_id: model, reference: 'base_footprint' }
+    state({
+      maps: [
+        { ...current, id: 'other-map', calibrated: true },
+        { ...current, ...fields },
+      ],
+    })
+    if (expected !== undefined) assert.equal(nav.summary().calibrated, expected)
+    assert.match(nav.block(), reason)
+    assert.throws(() => start(), { status: 422 })
+    assert.equal(jobs.active(serial), null)
+    assert.deepEqual(
+      upstream.sent.map((p) => p.op),
+      ['plan'],
+    )
+  })
+}
+test('T280 地图快照不同，切换前提示更换地图，旧预览不能启动', (t) => {
+  const { nav, observer, state, plan, start, command, upstream } = setup(t)
+  observer.board.sample.t280Rig = { kind: 'confirmed', matches: { [map]: true } }
+  plan()
+  assert.equal(nav.block(), '')
+  observer.board.sample.t280Rig.matches[map] = false
+  assert.match(nav.block(), /不一致/)
+  assert.throws(() => start(), /不一致/)
+  nav.mapping.ws = new Channel()
+  nav.mapping.state = { phase: 'idle' }
+  nav.mapping.last = Date.now()
+  state({ located: false, localization: { phase: 'idle' } })
+  assert.throws(() => command('select_map', { id: map }), /不一致/)
+  assert.throws(() => command('loc_start'), /不一致/)
+  assert.deepEqual(
+    upstream.sent.map((p) => p.op),
+    ['plan'],
+  )
+})
+test('T280 静态标定与地图相符，可请求定位和路径，保留车端拒绝原因', (t) => {
+  const { nav, observer, state, command, reply, plan, start, upstream } = setup(t)
+  observer.board.sample.t280Rig = { kind: 'static_floor', matches: { [map]: true } }
+  nav.mapping.ws = new Channel()
+  nav.mapping.state = { phase: 'idle' }
+  nav.mapping.last = Date.now()
+  state({
+    maps: [{ ...nav.state.maps[0], calibrated: false, calibration_source: 'static_floor' }],
+    located: false,
+    localization: { phase: 'idle' },
+  })
+  assert.equal(nav.summary().calibration.match, true)
+  command('loc_start')
+  reply('loc_start')
+  state({ located: true, localization: { phase: 'tracking', valid: true } })
+  plan()
+  state({ can_start: false, start_block_reason: '车端仅允许预览' })
+  assert.equal(nav.block(), '车端仅允许预览')
+  assert.throws(() => start(), /车端仅允许预览/)
+  assert.deepEqual(
+    upstream.sent.map((p) => p.op),
+    ['loc_start', 'plan'],
+  )
+})
+test('调度和车辆摘要优先显示新的定位进度，保留定位失败和路径受阻原因', (t) => {
+  const { nav, client, state } = setup(t)
+  state({
+    message: '请保持静止，等待重力对齐和地图匹配',
+    localization: { valid: true, phase: 'tracking', message: '定位可信，可选择目标点' },
+  })
+  assert.equal(nav.summary().note, '定位可信，可选择目标点')
+  assert.equal(client.sent.at(-1).note, nav.summary().note)
+  state({ phase: 'blocked', message: '当前位置受阻' })
+  assert.equal(nav.summary().note, '当前位置受阻')
+})
+test('T280 完整标定仍需车端独立放行', (t) => {
+  const { nav, state, plan, start, jobs, upstream } = setup(t)
+  plan()
+  state({ can_start: false, start_block_reason: '车端禁止启动' })
+  assert.equal(nav.summary().calibrated, true)
+  assert.match(nav.block(), /车端禁止启动/)
+  assert.throws(() => start(), { status: 422 })
+  assert.equal(jobs.active(serial), null)
+  assert.deepEqual(
+    upstream.sent.map((p) => p.op),
+    ['plan'],
   )
 })
 for (const [name, options] of [

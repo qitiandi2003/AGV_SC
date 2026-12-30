@@ -91,7 +91,7 @@ footer,
 }
 header {
   height: 69px;
-  gap: clamp(30px, 5vw, 85px);
+  gap: clamp(22px, 3vw, 60px);
   background: #10203c;
   color: white;
   padding: 0 max(3.5vw, calc((100vw - 1470px) / 2));
@@ -177,6 +177,14 @@ main {
   grid-template-columns: minmax(0, 1fr);
   gap: 18px;
 }
+@media (min-width: 961px) {
+  main.fleet-map {
+    max-width: none;
+    width: calc(100% - 40px);
+    margin: 12px auto;
+    gap: 10px;
+  }
+}
 .bar,
 .title,
 .car > div,
@@ -184,6 +192,11 @@ main {
 .sub,
 .boardTitle {
   justify-content: space-between;
+}
+.bar,
+.bar > div:first-child {
+  flex-wrap: wrap;
+  row-gap: 8px;
 }
 .bar > div {
   display: flex;
@@ -757,6 +770,7 @@ footer {
   }
   header nav a {
     flex: 1;
+    min-width: 0;
     flex-direction: column;
     font-size: 13px;
     padding: 8px 0;
@@ -774,6 +788,11 @@ footer {
     display: none;
   }
 }
+@media (max-width: 1400px) {
+  .live b {
+    display: none;
+  }
+}
 @media (max-width: 1240px) {
   header {
     gap: 22px;
@@ -783,9 +802,6 @@ footer {
   }
   nav a {
     padding: 0 10px;
-  }
-  .live b {
-    display: none;
   }
   .metric {
     padding: 14px;
@@ -804,7 +820,7 @@ footer {
     font-size: 12px;
   }
 }
-@media (max-width: 1040px) {
+@media (max-width: 1110px) {
   nav a {
     padding: 0 8px;
     gap: 6px;
@@ -816,7 +832,7 @@ footer {
     display: none;
   }
 }
-@media (max-width: 925px) {
+@media (max-width: 970px) {
   nav a svg.lucide {
     display: none;
   }
@@ -855,8 +871,7 @@ footer {
     gap: 2px;
     padding: 10px 12px 0;
   }
-  .brand span,
-  .live b {
+  .brand span {
     display: block;
   }
   nav {
@@ -964,6 +979,76 @@ footer {
   }
   .live b {
     display: none;
+  }
+}
+@media (max-width: 400px) {
+  .brand span {
+    display: none;
+  }
+}
+.system-fullscreen header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+.system-fullscreen main .stop-line {
+  top: 58px;
+}
+.system-fullscreen main {
+  width: calc(100% - 28px);
+  max-width: none;
+  margin: 12px auto;
+  gap: 12px;
+}
+.system-fullscreen {
+  scroll-padding-top: 118px;
+}
+@media (max-width: 760px) {
+  .system-fullscreen main .stop-line {
+    top: 116px;
+  }
+  .system-fullscreen main {
+    width: calc(100% - 16px);
+    gap: 8px;
+    margin: 8px auto;
+  }
+  .system-fullscreen {
+    --nav-height: clamp(300px, 56dvh, 650px);
+    --preview-height: clamp(390px, 63dvh, 740px);
+  }
+}
+@media (max-height: 520px) {
+  .system-fullscreen header {
+    position: static;
+  }
+}
+@media (min-width: 761px) {
+  .system-fullscreen {
+    scroll-padding-top: 66px;
+    --preview-height: max(400px, 100dvh - 330px);
+    --nav-height: max(350px, 100dvh - 370px);
+  }
+  .system-fullscreen header {
+    height: 56px;
+    padding: 0 16px;
+  }
+}
+@media (min-width: 1100px) {
+  .system-fullscreen main {
+    gap: 9px;
+  }
+  .system-fullscreen .panel.workbench {
+    padding-block: 6px;
+  }
+  .system-fullscreen .workbench > .context small {
+    width: auto;
+  }
+  .system-fullscreen .desk .title {
+    height: 44px;
+  }
+  .system-fullscreen .desk .map-tools,
+  .system-fullscreen .desk .interaction {
+    padding-block: 5px;
   }
 }
 .nav-line {

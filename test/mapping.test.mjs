@@ -1,8 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, getEventListeners } from 'node:events'
 import { Mapping, checkCloud, mapRequest } from '../server/mapping.mjs'
 import { Navigation } from '../server/navigation.mjs'
+import { webServer } from '../server/http.mjs'
 
 // All channels are in-memory, including the upstream mapping, cloud and preview sockets.
 class Channel extends EventEmitter {
@@ -208,6 +209,7 @@ test('局域网只读、非建图页、二进制请求不能建图，仅接受�
   // Exercise the same role gate as the WS upgrade handler, without creating a timer or a real socket.
   const entry = Object.assign(Object.create(Navigation.prototype), nav, {
     mapping,
+    center: { connections: new Map() },
     clients: new Set(),
     block: () => '',
   })
@@ -426,4 +428,117 @@ test('建图通道重置会关闭并释放全部在途预览', async (t) => {
   mapping.reset('失联')
   await Promise.all(failures)
   assert.equal(mapping.inflight.size, 0)
+})
+
+test('快速切图只取消相应预览，立即可用新请求替换，保留其余请求和并发上限', async (t) => {
+  const { mapping, sockets, upstream } = setup(t)
+  const already = AbortSignal.abort()
+  await assert.rejects(mapping.preview(query(), already), { name: 'AbortError' })
+  assert.equal(sockets.length, 1)
+  const others = Array.from({ length: 3 }, () => mapping.preview(query()))
+  for (let i = 0; i < 10; i++) {
+    const controller = new AbortController()
+    const read = mapping.preview(query('cloud'), controller.signal)
+    const socket = sockets.at(-1)
+    assert.equal(mapping.inflight.size, 4)
+    await assert.rejects(mapping.preview(query()), { status: 429 })
+    controller.abort()
+    assert.equal(mapping.inflight.size, 3)
+    assert.equal(socket.readyState, 3)
+    assert.equal(socket.listenerCount('message'), 0)
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
+    socket.incoming(cloud(1, 1, true), true)
+    await assert.rejects(read, { name: 'AbortError' })
+  }
+  const replacement = mapping.preview(query())
+  assert.equal(mapping.inflight.size, 4)
+  for (const socket of [...mapping.inflight]) socket.incoming(png, true)
+  for (const read of [...others, replacement]) assert.deepEqual((await read).body, png)
+  assert.equal(mapping.inflight.size, 0)
+  assert.equal(upstream.readyState, 1)
+  assert.deepEqual(upstream.sent, [])
+})
+
+test('建连中取消不等待关闭事件，迟到的错误不会影响同图新预览', async (t) => {
+  const { mapping, sockets } = setup(t)
+  const controller = new AbortController()
+  const read = mapping.preview(query(), controller.signal)
+  const opening = sockets.at(-1)
+  opening.readyState = 0
+  opening.terminate = () => {
+    opening.readyState = 2
+  }
+  controller.abort()
+  assert.equal(opening.readyState, 2)
+  assert.equal(mapping.inflight.size, 0)
+  const next = mapping.preview(query())
+  opening.emit('error', new Error('closed before handshake'))
+  opening.emit('close')
+  assert.equal(mapping.inflight.size, 1)
+  sockets.at(-1).incoming(png, true)
+  assert.deepEqual((await next).body, png)
+  await assert.rejects(read, { name: 'AbortError' })
+})
+
+test('HTTP 响应提前关闭仅释放当前车辆的本次预览，正常读完 GET 仍等待车端结果', async (t) => {
+  const a = setup(t),
+    b = setup(t)
+  const center = {
+    connections: new Map(
+      [a, b].map(({ mapping }, i) => [
+        String(i),
+        { nav: { mapping }, config: { host: '192.168.8.' + (i + 1), httpPort: 8090 } },
+      ]),
+    ),
+    close() {},
+  }
+  // Exercise the HTTP handler in memory without binding a port or contacting a device.
+  const { server } = webServer(center)
+  server.emit('listening')
+  t.after(() => server.emit('close'))
+  const [handle] = server.listeners('request')
+  function request(key) {
+    const req = Object.assign(new EventEmitter(), {
+      socket: { localAddress: '127.0.0.1', remoteAddress: '127.0.0.1', localPort: 8210 },
+      method: 'GET',
+      headers: { host: '127.0.0.1:8210' },
+      url: '/api/v1/map-preview?key=' + key + '&' + query(),
+    })
+    const res = Object.assign(new EventEmitter(), {
+      setHeader() {},
+      writeHead(status) {
+        this.status = status
+      },
+      end(body) {
+        this.body = body
+      },
+    })
+    const done = handle(req, res)
+    req.emit('close')
+    return { res, done }
+  }
+  const first = request(0),
+    sameCar = request(0),
+    otherCar = request(1)
+  assert.equal(a.mapping.inflight.size, 2)
+  assert.equal(b.mapping.inflight.size, 1)
+  first.res.destroyed = true
+  first.res.emit('close')
+  await first.done
+  assert.equal(first.res.status, undefined)
+  assert.equal(a.mapping.inflight.size, 1)
+  assert.equal(b.mapping.inflight.size, 1)
+  assert.equal(a.sockets[1].readyState, 3)
+  for (const f of [a, b]) f.sockets.at(-1).incoming(png, true)
+  for (const { res, done } of [sameCar, otherCar]) {
+    await done
+    assert.equal(res.status, 200)
+    assert.equal(res.listenerCount('close'), 0)
+    assert.deepEqual(res.body, png)
+  }
+  const bad = request(0)
+  a.sockets.at(-1).incoming(cloud(), true)
+  await bad.done
+  assert.equal(bad.res.status, 502)
+  assert.equal(bad.res.listenerCount('close'), 0)
 })

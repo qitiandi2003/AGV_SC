@@ -14,7 +14,7 @@ import {
   MapPinned,
   ScrollText,
 } from '@lucide/vue'
-import { readOnly, online, orders, busy, label, text, num, time, stamp, toast, send } from './store'
+import { admin, readOnly, online, orders, busy, label, text, num, time, stamp, toast, send } from './store'
 const props = defineProps({ v: Object })
 defineEmits(['connect', 'jump'])
 const board = computed(() => (online.value ? props.v.board : null))
@@ -91,8 +91,7 @@ const notice = computed(() => {
   if (v.reason) return v.reason
   if (cat.value && !v.id) return '车端尚未提供稳定 ID，不能绑定工单。'
   if (nav.value?.enabled && !nav.value.online) return nav.value.note || '导航服务尚未连接。'
-  if (t280.value && nav.value?.map && !nav.value.calibrated)
-    return '当前地图缺少完整标定，可定位和预览，不能启动导航。'
+  if (t280.value && nav.value?.map) return nav.value.calibration?.startBlock || ''
   return ''
 })
 const connection = computed(() => [
@@ -136,7 +135,7 @@ function disconnect() {
           车辆记录
         </button>
         <button
-          v-if="!readOnly"
+          v-if="admin"
           class="btn"
           @click="refresh"
           :disabled="!online || busy || occupied"
@@ -204,7 +203,7 @@ function disconnect() {
           主控状态
         </b>
         <span>{{ v.boardNote || '主控未连接' }}</span>
-        <button v-if="!readOnly" class="link" :disabled="busy || !online" @click="$emit('connect')">
+        <button v-if="admin" class="link" :disabled="busy || !online" @click="$emit('connect')">
           连接主控
         </button>
         <button class="link" @click="$emit('jump', 'adapters', v)">查看接入</button>
@@ -312,7 +311,7 @@ function disconnect() {
           </b>
           <span v-if="board">{{ board.name }}</span>
           <button
-            v-if="!readOnly"
+            v-if="admin"
             class="link"
             :disabled="busy || !online || occupied"
             :title="occupied ? '请待作业结束后断开' : ''"

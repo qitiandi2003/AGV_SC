@@ -4,10 +4,8 @@ import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
 import { webServer } from '../server/http.mjs'
 import { Center } from '../server/center.mjs'
-const { server, shutdown } = webServer(
-  new Center({ file: ':memory:', gateways: [], discover: false }),
-  'dist',
-)
+const center = new Center({ file: ':memory:', gateways: [], discover: false })
+const { server, shutdown } = webServer(center, 'dist')
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 let b
@@ -22,14 +20,39 @@ try {
   await p.goto('http://127.0.0.1:' + server.address().port)
   await p.getByText('中控在线').waitFor()
   assert.equal(await p.locator('.car').count(), 0)
-  await btn('新建工单').click()
-  await p.getByLabel('起点').fill('装料区')
-  await p.getByLabel('终点').fill('卸料区')
-  await btn('交换工位').click()
-  assert.equal(await p.getByLabel('起点').inputValue(), '卸料区')
-  await btn('交换工位').click()
-  await btn('确认登记').click()
-  await p.waitForURL('**/#orders')
+  await btn('系统全屏').click()
+  await btn('退出系统全屏').waitFor()
+  await p.locator('nav a[href="#events"]').click()
+  await p.waitForURL('**/#events')
+  assert.equal(await p.evaluate(() => document.fullscreenElement === document.documentElement), true)
+  await p.keyboard.press('Escape')
+  await btn('系统全屏').waitFor()
+  await p.locator('nav a[href="#fleet"]').click()
+  const checkOrderEntry = async () => {
+    await btn('新建工单').waitFor()
+    assert.equal(await p.getByRole('button', { name: /新建工单|地图点位工单|登记第一张工单/ }).count(), 1)
+    await btn('新建工单').click()
+    const dialog = p.getByRole('dialog', { name: '新建地图工单' })
+    await dialog.waitFor()
+    assert.equal(await dialog.getByText('两点运输', { exact: true }).count(), 0)
+    assert.equal(await dialog.locator('input[name=src], input[name=dst]').count(), 0)
+    assert.ok(await btn('加入队列').isDisabled())
+    await btn('返回').click()
+    await dialog.waitFor({ state: 'hidden' })
+    assert.equal(center.snapshot().orders.length, 0)
+  }
+  await checkOrderEntry()
+  await p.locator('nav a[href="#orders"]').click()
+  await p.locator('.queue').waitFor()
+  await checkOrderEntry()
+  // Historic two-stop orders remain searchable and cancellable after the editor is retired.
+  center.write('/orders', {
+    request_id: 'legacy-order',
+    boot_id: center.boot,
+    src: '装料区',
+    dst: '卸料区',
+    priority: 2,
+  })
   await p.getByText('等待匹配车机').waitFor()
   await p.getByLabel('搜索工单').fill('找不到')
   await btn('清除筛选').click()

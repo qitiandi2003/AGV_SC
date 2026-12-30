@@ -17,8 +17,26 @@ import { online, orders, readOnly, toast, num, modelName } from './store'
 import NavMap from './NavMap.vue'
 import VehicleWorkbench from './VehicleWorkbench.vue'
 
-const props = defineProps({ v: Object, initialOrder: Number, initialTarget: Object })
-const emit = defineEmits(['create', 'consumed', 'owning'])
+const props = defineProps({
+  v: Object,
+  initialOrder: Number,
+  initialTarget: Object,
+  planRequest: Object,
+  fleet: Boolean,
+  focused: Boolean,
+  camera: Object,
+})
+const emit = defineEmits(['create', 'consumed', 'owning', 'planConsumed'])
+let requestedPlan
+watch(
+  () => props.planRequest,
+  (intent) => {
+    if (!intent) return
+    requestedPlan = intent
+    emit('planConsumed')
+  },
+  { immediate: true },
+)
 let draft = props.initialTarget
 const snapshot = shallowRef(null),
   image = shallowRef(null),
@@ -32,7 +50,8 @@ const snapshot = shallowRef(null),
   confirming = ref('')
 const s = computed(() => snapshot.value?.state)
 const model = computed(() => props.v.expected || props.v.modelId)
-const t280 = computed(() => model.value === 'wheeltec_4ws')
+const calibration = computed(() => snapshot.value?.calibration)
+const previewOnly = computed(() => !!calibration.value?.startBlock)
 const tracer = computed(() => model.value === 'agilex_tracer_2')
 const vehicleName = computed(() => props.v.catalog?.model?.name || modelName(model.value))
 const obstructed = computed(() => online.value && s.value?.running === false && s.value.phase === 'blocked')
@@ -85,14 +104,37 @@ const queue = computed(() =>
 )
 const job = computed(() => queue.value.find((j) => j.id === (snapshot.value?.active || orderId.value)))
 const drop = computed(() => job.value?.run?.state === 'pickup_done' || job.value?.run?.leg === 'drop')
-const dest = computed(() => (drop.value ? job.value.dst : job.value?.src))
+const route = computed(() => job.value?.route)
+const wrongMap = computed(() => route.value && route.value.map !== s.value?.map_id)
+const routeProgress = computed(() =>
+  route.value
+    ? '第 ' +
+      (route.value.completed + 1) +
+      ' / ' +
+      route.value.names.length +
+      ' 站 · ' +
+      route.value.names[route.value.completed]
+    : '',
+)
+const itinerary = (j) =>
+  j.route ? j.route.names.length + ' 站 · ' + j.route.names.join(' → ') : j.src + ' → ' + j.dst
+const dest = computed(() =>
+  route.value ? route.value.names[route.value.completed] : drop.value ? job.value.dst : job.value?.src,
+)
 const target = computed(() =>
-  mode.value === 'seed' || !job.value ? point.value : stations.value.find((t) => t.name === dest.value),
+  mode.value === 'seed' || !job.value
+    ? point.value
+    : wrongMap.value
+      ? null
+      : route.value?.current || stations.value.find((t) => t.name === dest.value),
 )
 const missing = computed(
   () =>
     job.value &&
-    [job.value.src, job.value.dst].filter((n) => !stations.value.some((t) => t.name === n)).join('、'),
+    !route.value?.current &&
+    (route.value?.names || [job.value.src, job.value.dst])
+      .filter((n) => !stations.value.some((t) => t.name === n))
+      .join('、'),
 )
 const pendingOperation = computed(
   () =>
@@ -124,6 +166,7 @@ const ready = computed(
   () =>
     !!preview.value &&
     !snapshot.value.block &&
+    !previewOnly.value &&
     (!obstructed.value || s.value.can_start === true) &&
     trusted.value &&
     !locked.value &&
@@ -185,7 +228,7 @@ const step = computed(() => {
           ? '请现场复核停车状态和受阻路段，复核后再规划。'
           : '请现场核实车辆已停稳、检查地图及受阻路段，再重新选点规划。',
     ]
-  if (readOnly) return ['只读查看', nav.message || '请在中控主机操作']
+  if (readOnly) return ['浏览模式', '可在地图上标记目标。请点击「获取操作权限」后请求规划。']
   if (mapBusy.value) return ['调度暂停', '等待建图或转换完成']
   if (nav.loading) return ['加载地图', '正在接收车端栅格']
   if (pending.value || nav.planning)
@@ -197,6 +240,7 @@ const step = computed(() => {
   if (awaitingOrder.value) return ['同步工单', '正在读取工单 #' + awaitingOrder.value + '，收到后自动选中。']
   if (reviewRequired.value) return ['待现场复核', '请核对停车状态和交接进度，复核后重新规划。']
   if (!map.value) return ['等待地图', '在地图中心加载地图，加载成功后自动开始定位。']
+  if (wrongMap.value) return ['地图不匹配', '请在地图中心加载工单地图「' + route.value.mapName + '」。']
   if (mode.value === 'seed')
     return [
       '校正定位',
@@ -219,12 +263,29 @@ const step = computed(() => {
         : '请核实实车反馈与三轴速度，停稳后再操作。',
     ]
   if (confirming.value) return ['启动前复核', '核对本段目的地、朝向和现场通行条件。']
+  if (preview.value && previewOnly.value)
+    return ['路径预览', nav.start_block_reason || snap.block || '可查看规划路线，自动行驶待复核。']
   if (preview.value)
     return ready.value
       ? ['路径已生成', '核对地图上的蓝色路径和终点，再复核启动。']
       : ['暂不可启动', snap.block || '请等待车端确认执行条件。']
-  if (job.value?.run?.state === 'pickup_done') return ['等待交接', '已到起点。完成现场交接后再规划至终点。']
-  return ['等待规划', '目标已选。请求车端规划只生成预览，行驶需另行确认。']
+  if (job.value?.run?.state === 'pickup_done')
+    return route.value
+      ? [
+          '到站停稳',
+          '已到达 ' +
+            route.value.names[route.value.completed - 1] +
+            '，请核对现场后规划至 ' +
+            dest.value +
+            '。',
+        ]
+      : ['等待交接', '已到起点。完成现场交接后再规划至终点。']
+  return [
+    '等待规划',
+    previewOnly.value
+      ? '目标已选。可请求车端规划并查看路径。'
+      : '目标已选。请求车端规划只生成预览，行驶需另行确认。',
+  ]
 })
 const blocker = computed(() => {
   const text = snapshot.value?.block
@@ -234,6 +295,7 @@ const blocker = computed(() => {
     !map.value ||
     !text ||
     text === step.value[1] ||
+    text === calibration.value?.startBlock ||
     (!preview.value && text === '等待有效路径预览') ||
     (!trusted.value && text === '请先完成定位')
   )
@@ -250,7 +312,11 @@ const selectedStation = computed(() => {
     : ''
 })
 function createOrder() {
-  emit('create', { stations: stations.value, vehicle: props.v, src: selectedStation.value })
+  const initial =
+    !job.value && mode.value === 'goal' && point.value && map.value
+      ? { serial: props.v.id, map: map.value.id, boot: s.value.boot_id, point: { ...point.value } }
+      : null
+  emit('create', { vehicle: props.v, initial })
 }
 function chooseOrder() {
   if (locked.value || snapshot.value?.active || !queue.value.length) return
@@ -281,6 +347,7 @@ function send(op, data = {}) {
   socket.send(JSON.stringify({ ...data, op, boot_id, map_id, execution_id, seq }))
 }
 function leave() {
+  requestedPlan = null
   confirming.value = ''
   if (snapshot.value?.owner || pending.value === 'nav_start') send('leave')
 }
@@ -288,6 +355,7 @@ function hidden() {
   if (document.hidden) leave()
 }
 function clear() {
+  requestedPlan = null
   snapshot.value = image.value = point.value = null
   confirming.value = pending.value = ''
 }
@@ -433,6 +501,12 @@ watch(ready, (v) => {
   if (!v) confirming.value = ''
 })
 watch(
+  () => props.focused,
+  () => {
+    confirming.value = ''
+  },
+)
+watch(
   () => preview.value?.id,
   () => {
     confirming.value = ''
@@ -471,10 +545,34 @@ function pick(p) {
   name.value = p?.name || ''
 }
 function plan() {
+  requestedPlan = null
   if (!canPlan.value || confirming.value) return
   const j = job.value
   send('plan', j ? { order: { id: j.id, rev: j.rev } } : target.value)
 }
+// Only an explicit planning click can request one preview. Never replay after reconnection.
+watch([job, map, snapshot], () => {
+  const intent = requestedPlan
+  if (!intent || !s.value || !map.value || !job.value) return
+  requestedPlan = null
+  if (
+    performance.now() - intent.at > 3500 ||
+    document.hidden ||
+    !document.hasFocus() ||
+    (props.fleet && !props.focused) ||
+    props.v.id !== intent.serial ||
+    job.value.id !== intent.id ||
+    job.value.rev !== intent.rev ||
+    route.value?.map !== intent.map ||
+    wrongMap.value ||
+    !canPlan.value ||
+    mode.value !== 'goal'
+  ) {
+    error.value = '当前条件未满足，未自动规划。请核对车辆、地图、定位和工单状态。'
+    return
+  }
+  plan()
+})
 function start() {
   if (ready.value && confirming.value === preview.value.id)
     send('nav_start', { preview_id: confirming.value, confirm: true })
@@ -490,20 +588,45 @@ function review() {
 function remove(t) {
   if (window.confirm('确认从当前地图移除工位「' + t.name + '」？')) send('remove', { name: t.name })
 }
+function planHead() {
+  const id = props.v.navigation?.traffic?.next
+  const first = queue.value.find((j) => j.id === id && j.route && j.route.map === map.value?.id)
+  if (
+    !first ||
+    locked.value ||
+    confirming.value ||
+    first.run?.state === 'review' ||
+    (first.run && !['ready', 'pickup_done'].includes(first.run.state)) ||
+    !trusted.value ||
+    !snapshot.value?.stopped ||
+    performance.now() - last > 400
+  )
+    return false
+  selectPoint()
+  orderId.value = id
+  if (job.value?.id !== id || !canPlan.value) return false
+  plan()
+  return pending.value === 'plan'
+}
+function requestStop() {
+  if (snapshot.value?.owner) send('nav_cancel')
+  else if (pending.value === 'nav_start') leave()
+}
+defineExpose({ planHead, requestStop })
 </script>
 <template>
-  <VehicleWorkbench :v="v" :active="active || mapBusy" />
+  <VehicleWorkbench v-if="!fleet" :v="v" :active="active || mapBusy" />
   <div class="desk">
     <section class="panel chart">
       <div class="title map-title">
         <h2>
           <MapPinned />
-          导航地图
+          {{ fleet ? '车队地图' : '导航地图' }}
           <span :title="mapName">{{ mapName }}</span>
         </h2>
         <span class="pill" :class="s ? 'online' : 'offline'">{{ s ? '导航服务在线' : '等待导航服务' }}</span>
       </div>
-      <div class="map-tools" v-if="!navigating">
+      <div class="map-tools" v-if="!navigating && !fleet">
         <div class="map-links" role="group" aria-label="地图与导航">
           <a href="#maps" class="btn" title="在地图中心选择地图，加载成功后自动开始全局定位">
             <Layers />
@@ -525,27 +648,41 @@ function remove(t) {
         <span class="map-busy" v-if="mapBusy">建图或转换进行中，完成后可继续调度。</span>
       </div>
       <NavMap
+        v-if="!fleet || focused"
+        :camera="camera"
         :map="map"
         :state="s"
+        :nearby="snapshot?.nearby"
+        :vehicle-label="fleet ? v.host : ''"
         :target="target"
         :mode="
-          locked || !map || confirming || retained || awaitingOrder || (job && mode === 'goal') ? '' : mode
+          !map ||
+          !online ||
+          navigating ||
+          s?.loading ||
+          s?.planning ||
+          pending ||
+          confirming ||
+          retained ||
+          awaitingOrder ||
+          (job && mode === 'goal')
+            ? ''
+            : mode
         "
         :stations="stations"
         @pick="pick"
       />
       <div class="mapinfo" v-if="map">
         <span>{{ map.resolution * 100 }} cm / 格 · 可选目标 {{ map.goal_cells ?? '—' }} 格</span>
-        <span v-if="!navigating && target && !preview && s?.path?.length">
-          蓝线为上次规划，请重新规划当前目标
+        <span v-if="!navigating && target && !readOnly && !preview && s?.path?.length">
+          请为当前目标重新规划
         </span>
       </div>
-      <div class="callout" v-if="current && ((t280 && !current.calibrated) || map?.goal_cells === 0)">
+      <div class="callout" v-if="current && map?.goal_cells === 0">
         <TriangleAlert />
         <div>
           <strong>导航启动受限</strong>
-          <div v-if="t280 && !current.calibrated">前雷达外参未实车标定，车端只允许定位和路径预览。</div>
-          <div v-if="map?.goal_cells === 0">地图没有可用目标区，请补采覆盖工位和通道的地面地图。</div>
+          <div>地图没有可用目标区，请补采覆盖工位和通道的地面地图。</div>
         </div>
       </div>
     </section>
@@ -607,14 +744,15 @@ function remove(t) {
             <div
               v-if="
                 !obstructed &&
-                s?.message &&
-                s.message !== step[1] &&
-                s.message !== blocker &&
-                s.message !== error
+                s &&
+                snapshot.note &&
+                snapshot.note !== step[1] &&
+                snapshot.note !== blocker &&
+                snapshot.note !== error
               "
               class="reported"
             >
-              车端 · {{ s.message }}
+              车端 · {{ snapshot.note }}
             </div>
           </div>
         </div>
@@ -632,7 +770,12 @@ function remove(t) {
           <button
             class="btn"
             v-if="!readOnly && !navigating && !confirming"
-            :disabled="!!pendingOperation || !map || (!locating && (mapBusy || !snapshot?.stopped))"
+            :disabled="
+              !!pendingOperation ||
+              !map ||
+              (!locating && (mapBusy || !snapshot?.stopped || !!calibration?.locationBlock))
+            "
+            :title="(!locating && calibration?.locationBlock) || undefined"
             @click="send(locating ? 'loc_stop' : 'loc_start')"
           >
             {{ locating ? '停止定位' : '开始定位' }}
@@ -640,7 +783,7 @@ function remove(t) {
         </div>
         <small v-if="trusted" class="mono live-pose">{{ showPoint(loc) }}</small>
         <div v-if="job && (readOnly || navigating)" class="task">
-          <b>#{{ job.id }} · {{ job.src }} → {{ job.dst }}</b>
+          <b>#{{ job.id }} · {{ routeProgress || itinerary(job) }}</b>
           <div>{{ job.reason }}</div>
         </div>
         <template v-if="!readOnly && !navigating">
@@ -682,13 +825,22 @@ function remove(t) {
             <select v-model.number="orderId" aria-label="选择工单" :disabled="locked">
               <option :value="0">选择运输工单</option>
               <option v-for="j in queue" :key="j.id" :value="j.id">
-                #{{ j.id }} · {{ j.src }} → {{ j.dst }} · {{ ['', '低', '普通', '紧急'][j.priority] }}
+                #{{ j.id }} · {{ itinerary(j) }} · {{ ['', '低', '普通', '紧急'][j.priority] }}
               </option>
             </select>
           </div>
           <div v-if="job && mode === 'goal' && !confirming" class="task">
-            <b>#{{ job.id }} · {{ job.src }} → {{ job.dst }}</b>
-            <div>{{ drop ? '第 2 段 · 终点' : '第 1 段 · 起点' }} · {{ job.reason }}</div>
+            <b>#{{ job.id }} · {{ routeProgress || itinerary(job) }}</b>
+            <div v-if="route" class="route-stops">
+              <span
+                v-for="(n, i) in route.names"
+                :key="n"
+                :class="{ past: i < route.completed, next: i === route.completed }"
+              >
+                {{ i + 1 }} · {{ n }} {{ route.assignments ? modelName(route.assignments[i].model) : '' }}
+              </span>
+            </div>
+            <div v-else>{{ drop ? '第 2 段 · 终点' : '第 1 段 · 起点' }} · {{ job.reason }}</div>
           </div>
           <button
             v-if="reviewRequired"
@@ -757,7 +909,13 @@ function remove(t) {
                 @click="plan"
               >
                 <Route />
-                {{ job?.run?.state === 'pickup_done' ? '确认交接并规划至终点' : '请求车端规划' }}
+                {{
+                  job?.run?.state === 'pickup_done'
+                    ? route
+                      ? '规划至下一站 · ' + dest
+                      : '确认交接并规划至终点'
+                    : '请求车端规划'
+                }}
               </button>
               <div v-if="preview && Number.isFinite(s?.length)" class="row route-info">
                 <b>车端规划路径</b>
@@ -766,15 +924,21 @@ function remove(t) {
               <div class="attention" v-if="confirming">
                 <b>即将启动实车 · {{ v.host }}</b>
                 <div>地图 · {{ mapName }}</div>
-                <div>{{ job ? '工单 #' + job.id + ' · ' + dest : '单点导航' }} · {{ showPoint(target) }}</div>
+                <div>
+                  {{ job ? '工单 #' + job.id + ' · ' + (routeProgress || dest) : '单点导航' }} ·
+                  {{ showPoint(target) }}
+                </div>
                 <p>确认路线、现场净空和实体急停，保持页面前台。</p>
+                <p v-if="v.navigation?.traffic">
+                  多车互斥模式。请在现场确认其他车辆停在本段路线及转弯范围之外。
+                </p>
                 <div class="row">
                   <button class="btn" @click="confirming = ''">返回</button>
                   <button class="btn stop" :disabled="!ready" @click="start">确认实车启动</button>
                 </div>
               </div>
               <button
-                v-else-if="preview"
+                v-else-if="preview && !previewOnly"
                 class="btn primary"
                 :disabled="!ready"
                 @click="confirming = preview.id"
@@ -786,24 +950,23 @@ function remove(t) {
           </template>
         </template>
         <button
-          v-if="!readOnly && !active && !confirming && !awaitingOrder"
+          v-if="(!fleet || focused) && !readOnly && !active && !confirming && !awaitingOrder"
           class="link new-order"
           :disabled="locked"
           @click="createOrder"
         >
-          新建运输工单
+          新建工单
           <ChevronRight />
         </button>
       </div>
     </section>
   </div>
-  <section class="panel">
+  <section v-if="!fleet" class="panel">
     <div class="title">
       <h2>
         <MapPin />
         地图工位 · {{ stations.length }}
       </h2>
-      <span v-if="!readOnly && !active && stations.length">点击工位作为单点目标</span>
     </div>
     <div class="points" v-if="stations.length">
       <div class="row" v-for="t in stations" :key="t.name">
@@ -834,6 +997,29 @@ function remove(t) {
   </section>
 </template>
 <style scoped>
+.route-stops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 110px;
+  overflow: auto;
+  margin-top: 8px;
+}
+.route-stops span {
+  padding: 4px 8px;
+  background: #e5edf8;
+  border-radius: 5px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.route-stops .past {
+  background: #dcf7ed;
+  color: #08604d;
+}
+.route-stops .next {
+  background: var(--blue);
+  color: white;
+}
 .desk {
   display: grid;
   grid-template-columns: minmax(0, 1.65fr) minmax(365px, 1fr);

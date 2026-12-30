@@ -14,11 +14,13 @@ import {
 } from '@lucide/vue'
 import { online, readOnly, stamp } from './store'
 import MappingCloud from './MappingCloud.vue'
+import { wheelFactor } from './cloud-view.mjs'
 
 const props = defineProps({
   v: Object,
   maps: { type: Array, default: () => [] },
   activeId: String,
+  locked: Boolean,
   busy: Boolean,
   locating: Boolean,
   reason: String,
@@ -41,18 +43,51 @@ function resetView() {
   zoom.value = 1
   dx.value = dy.value = 0
 }
-function scale(factor) {
+const bound = (x, size) =>
+  Math.max((-size * (zoom.value - 1)) / 2, Math.min((size * (zoom.value - 1)) / 2, x))
+function scale(factor, x = 0, y = 0) {
   const next = Math.min(12, Math.max(1, zoom.value * factor))
-  if (next === 1) return resetView()
-  dx.value *= next / zoom.value
-  dy.value *= next / zoom.value
+  if (next === zoom.value) return false
+  const ratio = next / zoom.value
   zoom.value = next
+  const box = gridView.value
+  dx.value = bound(x + (dx.value - x) * ratio, box.clientWidth)
+  dy.value = bound(y + (dy.value - y) * ratio, box.clientHeight)
+  return true
+}
+const gridView = ref(null)
+watch(gridView, (viewport, _, cleanup) => {
+  if (!viewport) return
+  let previous = 0
+  const img = viewport.querySelector('img')
+  function updateSize() {
+    if (!img?.naturalWidth || !img.naturalHeight) return
+    const size = Math.min(viewport.clientWidth / img.naturalWidth, viewport.clientHeight / img.naturalHeight)
+    if (!size) return
+    if (previous) {
+      drag = null
+      dx.value = bound((dx.value * size) / previous, viewport.clientWidth)
+      dy.value = bound((dy.value * size) / previous, viewport.clientHeight)
+    }
+    previous = size
+  }
+  const resize = new ResizeObserver(updateSize)
+  img.addEventListener('load', updateSize)
+  resize.observe(viewport)
+  cleanup(() => {
+    img.removeEventListener('load', updateSize)
+    resize.disconnect()
+  })
+})
+function wheel(e) {
+  if (drag || !e.deltaY || e.ctrlKey || e.metaKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return
+  const r = gridView.value.getBoundingClientRect()
+  const factor = wheelFactor(e.deltaY, e.deltaMode, r.height)
+  if (scale(factor, e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2)) e.preventDefault()
 }
 function pan(e) {
   if (!drag || drag.id !== e.pointerId) return
   const box = e.currentTarget
-  const bound = (x, size) =>
-    Math.max((-size * (zoom.value - 1)) / 2, Math.min((size * (zoom.value - 1)) / 2, x))
   dx.value = bound(drag.x + e.clientX, box.clientWidth)
   dy.value = bound(drag.y + e.clientY, box.clientHeight)
 }
@@ -62,6 +97,7 @@ function begin(e) {
   drag = { id: e.pointerId, x: dx.value - e.clientX, y: dy.value - e.clientY }
 }
 const frame = shallowRef(null)
+const cachedCloud = new Map()
 const editing = ref(false)
 const settings = reactive({ resolution: 0.05, min_z: 0.5, max_z: 2 })
 const short = (id) => id?.slice(0, 8) || '—'
@@ -79,6 +115,7 @@ const list = computed(() =>
 )
 const item = computed(() => props.maps.find((m) => m.id === props.selectedId))
 const grid = computed(() => item.value?.grid)
+const calibration = computed(() => (vehicleModel.value === 'wheeltec_4ws' ? item.value?.calibration : null))
 const loaded = computed(() => !!item.value && props.activeId === item.value.id)
 const vehicleModel = computed(() => props.v?.expected || props.v?.modelId)
 const compatible = computed(
@@ -116,8 +153,9 @@ const validation = computed(() => {
 })
 watch(
   [() => props.v?.key, () => item.value?.id, () => grid.value?.version],
-  () => {
-    kind.value = grid.value?.version ? 'grid' : 'cloud'
+  ([key, id], previous) => {
+    if (previous[0] !== key || previous[1] !== id || !grid.value?.version)
+      kind.value = grid.value?.version ? 'grid' : 'cloud'
     editing.value = false
     const g = grid.value
     Object.assign(settings, {
@@ -139,13 +177,21 @@ const url = computed(() => {
 })
 watch(
   [url, attempt],
-  async ([src], _, cleanup) => {
+  async ([src], previous, cleanup) => {
     resetView()
     frame.value = null
     image.value = ''
     error.value = ''
     loading.value = !!src
-    if (!src) return
+    if (!src) {
+      cachedCloud.clear()
+      return
+    }
+    if (src !== previous[0] && cachedCloud.has(src)) {
+      frame.value = cachedCloud.get(src)
+      loading.value = false
+      return
+    }
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 15000)
     const gridMode = kind.value === 'grid'
@@ -174,7 +220,11 @@ watch(
           reader.readAsDataURL(new Blob([data], { type: 'image/png' }))
         })
         if (!stale) image.value = source
-      } else frame.value = data
+      } else {
+        frame.value = data
+        cachedCloud.set(src, data)
+        if (cachedCloud.size > 3) cachedCloud.delete(cachedCloud.keys().next().value)
+      }
     } catch (e) {
       if (!stale)
         error.value = controller.signal.aborted
@@ -190,12 +240,28 @@ watch(
   { immediate: true },
 )
 function load() {
-  if (!item.value || block.value || !compatible.value || (loaded.value && props.locating)) return
-  const name = '「' + title(item.value) + '」'
+  if (
+    !item.value ||
+    block.value ||
+    !compatible.value ||
+    calibration.value?.locationBlock ||
+    (loaded.value && props.locating)
+  )
+    return
+  const name = '「' + title(item.value) + ' · ' + short(item.value.id) + '」'
   const prompt = loaded.value
     ? '确认在当前地图' + name + '上开始全局定位？'
     : (props.locating ? '将结束当前定位并清除路径预览。\n' : '') + '确认加载' + name + '并自动开始全局定位？'
-  if (window.confirm(prompt + '\n请核对车辆和作业区域，保持车辆静止。定位不会启动车辆行驶。'))
+  if (
+    window.confirm(
+      model(item.value) +
+        ' · ' +
+        props.v.host +
+        '\n' +
+        prompt +
+        '\n请核对车辆和作业区域，保持车辆静止。定位不会启动车辆行驶。',
+    )
+  )
     emit('load', item.value.id)
 }
 function convert() {
@@ -246,11 +312,13 @@ function convert() {
           :key="m.id"
           class="entry"
           :aria-pressed="selectedId === m.id"
+          :disabled="locked"
           @click="emit('select', m.id)"
         >
           <span class="row">
             <strong :title="title(m)">{{ title(m) }}</strong>
             <small v-if="activeId === m.id" class="tag">已加载</small>
+            <small v-else-if="m.calibration?.locationBlock" class="tag incompatible">仅预览</small>
           </span>
           <span class="row">
             <time>{{ stamp(m.saved_at) }}</time>
@@ -277,9 +345,14 @@ function convert() {
         </div>
         <a v-if="loaded && locating" class="btn primary" href="#navigation">
           <MapPinned />
-          查看导航
+          进入导航选点
         </a>
-        <button v-else-if="!readOnly" class="btn primary" :disabled="!!block || !compatible" @click="load">
+        <button
+          v-else-if="!readOnly"
+          class="btn primary"
+          :disabled="!!block || !compatible || !!calibration?.locationBlock"
+          @click="load"
+        >
           <MapPinned />
           {{ loaded ? '使用当前地图定位' : '加载地图并自动定位' }}
         </button>
@@ -301,15 +374,16 @@ function convert() {
           <RefreshCw />
         </button>
       </div>
-      <div class="canvas-area">
+      <div class="canvas-area" :class="{ 'cloud-area': kind === 'cloud' }">
         <p v-if="!online || !v?.key">中控连接已断开，等待恢复</p>
         <p v-else-if="loading" role="status">正在读取{{ kind === 'grid' ? '栅格' : '点云' }}…</p>
         <div v-else-if="error" class="preview-failure" role="alert">
           <p>{{ error }}</p>
           <button class="btn" @click="attempt++">重新读取</button>
         </div>
-        <div v-else-if="image" class="grid-viewport" @wheel.prevent="scale($event.deltaY < 0 ? 1.25 : 0.8)">
+        <div v-else-if="image" class="grid-viewport" @wheel="wheel">
           <div
+            ref="gridView"
             class="grid-pan"
             :class="{ zoomed: zoom > 1 }"
             @pointerdown="begin"
@@ -343,28 +417,21 @@ function convert() {
             未知
           </span>
         </div>
-        <MappingCloud
-          v-else-if="frame"
-          :key="item.id"
-          :frame="frame"
-          :state="{ boot_id: item.id, execution_id: item.id, phase: 'saved' }"
-        />
-        <p v-else>此地图暂无预览</p>
+        <p v-else-if="!frame">此地图暂无预览</p>
+        <KeepAlive :max="3">
+          <MappingCloud
+            v-if="frame && kind === 'cloud' && online"
+            :key="v.key + '|' + item.id"
+            :frame="frame"
+            :caption="title(item) + ' · ' + v.host"
+            :state="{ boot_id: v.key, execution_id: item.id, phase: 'saved' }"
+          />
+        </KeepAlive>
       </div>
       <dl class="spec">
         <div>
-          <dt>前雷达标定</dt>
-          <dd>
-            {{
-              item.calibrated === true
-                ? '已标定'
-                : item.calibration_source === 'static_floor'
-                  ? '仅地面校正'
-                  : item.calibrated === false
-                    ? '未标定'
-                    : '未记录'
-            }}
-          </dd>
+          <dt>地图类型</dt>
+          <dd>{{ grid ? '点云 + 栅格' : '仅点云' }}</dd>
         </div>
         <div>
           <dt>参考坐标系</dt>
@@ -410,11 +477,9 @@ function convert() {
       </details>
       <div class="notices" aria-live="polite">
         <p v-if="!compatible">此地图与当前车型或 base_footprint 坐标系不匹配，无法加载。</p>
-        <p v-else-if="vehicleModel === 'wheeltec_4ws' && item.calibrated !== true">
-          缺少完整标定，可定位和预览路径，禁止启动导航。
-        </p>
-        <p v-if="!readOnly && compatible && !loaded">
-          {{ locating ? '切图会结束原定位并清除路径预览。' : '' }}加载成功后自动定位，行驶需单独确认。
+        <p v-else-if="calibration?.locationBlock">{{ calibration.locationBlock }}</p>
+        <p v-if="!readOnly && compatible && !loaded && !calibration?.locationBlock">
+          {{ locating ? '切图会结束原定位并清除路径预览。' : '' }}加载成功后自动定位。
         </p>
         <p v-if="grid && (!grid.floor_supported || grid.free < 50)">
           <TriangleAlert />
@@ -522,6 +587,10 @@ function convert() {
 .entry .row {
   min-width: 0;
 }
+.tag.incompatible {
+  color: #98500b;
+  background: #fff1d8;
+}
 .tag {
   color: #087956;
   background: #dcf7ed;
@@ -587,10 +656,14 @@ function convert() {
   grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
   position: relative;
-  height: clamp(300px, 40vh, 550px);
+  height: var(--preview-height, clamp(350px, 49vh, 620px));
   background: #f1f5fb;
   border: 1px solid var(--line);
   border-radius: 10px;
+}
+.canvas-area.cloud-area {
+  height: var(--preview-height, clamp(455px, 56vh, 780px));
+  border: 0;
 }
 .grid-pan,
 .grid-pan img {
@@ -739,7 +812,10 @@ dd {
     padding: 14px;
   }
   .canvas-area {
-    height: 310px;
+    height: var(--preview-height, clamp(320px, 46dvh, 510px));
+  }
+  .canvas-area.cloud-area {
+    height: var(--preview-height, clamp(390px, 57dvh, 590px));
   }
 }
 </style>
