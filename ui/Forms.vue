@@ -34,6 +34,7 @@ const inactive = computed(() => readOnly || !online.value || busy.value || submi
 let composing = false
 const isOrder = type === 'order'
 const selected = ref([])
+const automatic = ref(false)
 const pendingPoint = ref(null)
 let initial = item?.initial
 const modelOf = (v) => v.catalog.model.id
@@ -170,11 +171,12 @@ const routeReady = computed(
     mapReady.value &&
     !!mapImage.value &&
     !!selected.value.length &&
-    selected.value.every((p) =>
-      recipients.value.some(
-        (v) => v.target === p.car.target && v.map === p.car.map && v.model === p.car.model,
-      ),
-    ),
+    (automatic.value ||
+      selected.value.every((p) =>
+        recipients.value.some(
+          (v) => v.target === p.car.target && v.map === p.car.map && v.model === p.car.model,
+        ),
+      )),
 )
 const firstCar = computed(() => vehicles.value.find((v) => v.id === selected.value[0]?.car?.target))
 const ahead = computed(() => {
@@ -195,6 +197,7 @@ const ahead = computed(() => {
   )
 })
 const canPreview = computed(() => {
+  if (automatic.value) return routeReady.value
   const v = firstCar.value
   return (
     routeReady.value && v && !ahead.value && !v.catalog?.busy && !v.navigation.running && v.navigation.located
@@ -210,6 +213,7 @@ const orderHint = computed(() => {
   if (!assigned.value.navigation.mapId) return '该车尚未加载地图。请先在地图中心加载地图。'
   if (!mapReady.value || !mapImage.value) return '正在读取地图和工位…'
   if (pendingPoint.value) return '请先添加或取消地图上的临时点。'
+  if (automatic.value) return '按首站可行路线选车。请核实地图对齐和载荷，每站启动前需确认。'
   if (selected.value.length && !routeReady.value) return '车辆或地图已变化，请重新分配标红的站点。'
   if (ahead.value) return '首站车辆需先完成工单 #' + ahead.value + '，本单可先排队。'
   if (selected.value.length && !firstCar.value?.navigation?.located) return '首站车辆尚未定位，可先加入队列。'
@@ -267,7 +271,11 @@ async function submit(event) {
       route: {
         map: stationMap.value,
         points: selected.value.map(({ name, x, y, yaw, temporary }) => ({ name, x, y, yaw, temporary })),
-        assignments: selected.value.map(({ car: { target, map, model } }) => ({ target, map, model })),
+        ...(automatic.value
+          ? { auto: true }
+          : {
+              assignments: selected.value.map(({ car: { target, map, model } }) => ({ target, map, model })),
+            }),
       },
     }
   } else if (type === 'add') {
@@ -307,16 +315,18 @@ async function submit(event) {
           }[type],
     )
     if (type === 'order' && result.order_id) {
-      const first = body.route.assignments[0]
-      emit('created', {
-        id: result.order_id,
-        ...body,
-        target: first.target,
-        model: first.model,
-        route: { ...body.route, map: first.map },
-        planNow,
-        rev: 1,
-      })
+      const first = body.route.assignments?.[0]
+      if (body.route.auto) emit('created', { id: result.order_id, auto: true, planNow })
+      else
+        emit('created', {
+          id: result.order_id,
+          ...body,
+          target: first.target,
+          model: first.model,
+          route: { ...body.route, map: first.map },
+          planNow,
+          rev: 1,
+        })
     }
     emit('close')
   } finally {
@@ -387,6 +397,7 @@ async function submit(event) {
               :base="assigned"
               :cars="recipients"
               :stations="suggestions"
+              v-model:automatic="automatic"
               v-model="selected"
               v-model:pending="pendingPoint"
               @update:model-value="clearError"

@@ -1,13 +1,19 @@
 <script setup>
 import { computed, ref, watch, nextTick } from 'vue'
 import { Inbox, Search, ArrowRight, ChevronDown, ListFilter } from '@lucide/vue'
-import { orders, vehicles, online, readOnly, busy, stamp, label, modelName } from './store'
+import { orders, vehicles, online, readOnly, busy, stamp, label, modelName, send, toast } from './store'
 const props = defineProps({ recent: Number })
 const filter = defineModel('filter', { required: true })
 const query = defineModel('query', { required: true })
 const emit = defineEmits(['dispatch', 'cancel', 'events', 'vehicle'])
 const expanded = ref(null)
-const status = (j) => (j.cancelled ? 'closed' : j.done ? 'done' : j.run?.state || 'ready')
+const status = (j) =>
+  j.cancelled ? 'closed' : j.done ? 'done' : j.run?.state || (j.auto?.phase === 'review' ? 'review' : 'ready')
+async function retry(j) {
+  if (j.target && !window.confirm('将解除工单 #' + j.id + ' 当前的车辆分配，重新比较其他可用车辆。继续吗？'))
+    return
+  if (await send('orders/retry', { id: j.id, rev: j.rev })) toast('正在重新选车 #' + j.id)
+}
 const filters = [
   ['all', '全部', () => true],
   ['open', '待处理', (j) => !j.cancelled && !j.done],
@@ -41,6 +47,7 @@ const searched = computed(() => {
           ?.map((a) => [a.target, modelName(a.model), fleet.value.get(a.target)?.host].join(' '))
           .join(' '),
         j.reason,
+        j.auto && '自动选车 ' + j.auto.reason,
         j.model,
         modelName(j.model),
         serial(j),
@@ -140,7 +147,9 @@ watch(
               {{ assigned(j).host || serial(j) }}
             </button>
             <span v-else class="mono">{{ serial(j) }}</span>
+            <small v-if="j.auto">自动分配 · {{ j.auto.reason }}</small>
           </template>
+          <span v-else-if="j.auto">中控自动选车</span>
           <span v-else>{{ j.model ? modelName(j.model) : '不限车型' }}</span>
         </div>
         <div class="status">
@@ -187,7 +196,23 @@ watch(
       <div class="extra" v-if="expanded === j.id">
         <span>登记于 {{ stamp(j.created) }}</span>
         <span v-if="serial(j)">车机 ID　{{ serial(j) }}</span>
-        <span v-else>车型要求　{{ j.model ? modelName(j.model) : '不限' }}</span>
+        <span v-else-if="!j.auto">车型要求　{{ j.model ? modelName(j.model) : '不限' }}</span>
+        <div v-if="j.auto" class="decision">
+          <strong>首站选车记录</strong>
+          <span v-for="c in j.auto.candidates" :key="c.host">
+            {{ c.host }} ·
+            {{ c.reason || (Number.isFinite(c.distance) ? c.distance.toFixed(2) + ' m' : '规划中')
+            }}{{ j.target === c.serial ? ' · 已选' : '' }}
+          </span>
+          <button
+            v-if="!readOnly && !j.cancelled && !j.run && ['review', 'assigned'].includes(j.auto.phase)"
+            class="btn"
+            :disabled="!online || busy"
+            @click="retry(j)"
+          >
+            重新选车
+          </button>
+        </div>
         <span v-if="j.route || j.run?.map">地图 ID　{{ j.route?.map || j.run.map }}</span>
         <div v-if="j.route" class="stops">
           <span
@@ -204,6 +229,7 @@ watch(
         </div>
         <b v-if="!j.cancelled && !j.done">
           {{
+            (!j.target && j.auto?.reason) ||
             block(j) ||
             (j.route
               ? j.run?.reason || '规划调度将请求当前站路径，确认后才会行驶'
@@ -227,6 +253,17 @@ watch(
   </section>
 </template>
 <style scoped>
+.decision {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+  align-items: center;
+  gap: 10px 18px;
+}
+.car-info small {
+  color: #526989;
+  font-size: 12px;
+}
 .queue {
   align-self: start;
 }

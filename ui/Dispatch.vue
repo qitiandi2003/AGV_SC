@@ -13,7 +13,7 @@ import {
   Layers,
   ScanLine,
 } from '@lucide/vue'
-import { online, orders, readOnly, toast, num, modelName } from './store'
+import { online, orders, readOnly, toast, num, modelName, send as submitOrder, busy } from './store'
 import NavMap from './NavMap.vue'
 import VehicleWorkbench from './VehicleWorkbench.vue'
 
@@ -26,7 +26,7 @@ const props = defineProps({
   focused: Boolean,
   camera: Object,
 })
-const emit = defineEmits(['create', 'consumed', 'owning', 'planConsumed'])
+const emit = defineEmits(['create', 'created', 'consumed', 'owning', 'planConsumed'])
 let requestedPlan
 watch(
   () => props.planRequest,
@@ -97,6 +97,7 @@ const queue = computed(() =>
     (j) =>
       !j.cancelled &&
       !j.done &&
+      (!j.auto || j.target) &&
       (!j.model || j.model === model.value) &&
       (!j.target || j.target === props.v.id) &&
       (!j.run || j.run.serial === props.v.id),
@@ -317,6 +318,48 @@ function createOrder() {
       ? { serial: props.v.id, map: map.value.id, boot: s.value.boot_id, point: { ...point.value } }
       : null
   emit('create', { vehicle: props.v, initial })
+}
+const submittingAuto = ref(false)
+async function autoSelect() {
+  if (
+    !props.focused ||
+    !props.fleet ||
+    locked.value ||
+    !point.value ||
+    !map.value ||
+    active.value ||
+    job.value ||
+    mode.value !== 'goal' ||
+    submittingAuto.value ||
+    busy.value
+  )
+    return
+  const { x, y, yaw } = point.value
+  const station = selectedStation.value
+  const temp = stations.value.map((t) => t.name)
+  let title = name.value.trim() || '临时目标'
+  if (!station && temp.includes(title)) {
+    if (name.value.trim()) return toast('名称与已保存工位重复，请更换名称或清空。')
+    let i = 1
+    while (temp.includes(title)) title = '临时目标 ' + i++
+  }
+  submittingAuto.value = true
+  try {
+    const result = await submitOrder('orders', {
+      target: props.v.id,
+      model: model.value,
+      priority: 2,
+      route: {
+        auto: true,
+        map: map.value.id,
+        points: [{ x, y, yaw, name: station || title, temporary: !station }],
+      },
+    })
+    if (result?.order_id && !disposed && props.focused)
+      emit('created', { id: result.order_id, auto: true, planNow: true })
+  } finally {
+    submittingAuto.value = false
+  }
 }
 function chooseOrder() {
   if (locked.value || snapshot.value?.active || !queue.value.length) return
@@ -831,6 +874,7 @@ defineExpose({ planHead, requestStop })
           </div>
           <div v-if="job && mode === 'goal' && !confirming" class="task">
             <b>#{{ job.id }} · {{ routeProgress || itinerary(job) }}</b>
+            <div v-if="job.auto">中控选车 · {{ job.auto.reason }}</div>
             <div v-if="route" class="route-stops">
               <span
                 v-for="(n, i) in route.names"
@@ -902,10 +946,22 @@ defineExpose({ planHead, requestStop })
                 </button>
               </div>
               <button
+                v-if="fleet && focused && !job && !confirming && !preview"
+                class="btn primary"
+                :disabled="!!locked || busy || !map || !point || submittingAuto || active"
+                @click="autoSelect"
+              >
+                <Route />
+                {{ submittingAuto ? '正在提交…' : '自动选车并规划' }}
+              </button>
+              <small v-if="fleet && focused && !job && !confirming && !preview" class="auto-tip">
+                生成单站工单，比较空闲车辆到此处的路线。
+              </small>
+              <button
                 v-if="!confirming"
                 class="btn"
-                :class="{ primary: !preview }"
-                :disabled="!canPlan"
+                :class="{ primary: !preview && (!fleet || job) }"
+                :disabled="!canPlan || submittingAuto"
                 @click="plan"
               >
                 <Route />
@@ -914,7 +970,9 @@ defineExpose({ planHead, requestStop })
                     ? route
                       ? '规划至下一站 · ' + dest
                       : '确认交接并规划至终点'
-                    : '请求车端规划'
+                    : fleet && !job
+                      ? '仅用当前车辆规划'
+                      : '请求车端规划'
                 }}
               </button>
               <div v-if="preview && Number.isFinite(s?.length)" class="row route-info">
@@ -929,6 +987,7 @@ defineExpose({ planHead, requestStop })
                   {{ showPoint(target) }}
                 </div>
                 <p>确认路线、现场净空和实体急停，保持页面前台。</p>
+                <p v-if="job?.auto">中控按首站路线选车。请核实地图坐标对齐、车辆载荷能力与货物交接条件。</p>
                 <p v-if="v.navigation?.traffic">
                   多车互斥模式。请在现场确认其他车辆停在本段路线及转弯范围之外。
                 </p>
@@ -997,6 +1056,10 @@ defineExpose({ planHead, requestStop })
   </section>
 </template>
 <style scoped>
+.auto-tip {
+  color: #49617f;
+  line-height: 1.55;
+}
 .route-stops {
   display: flex;
   flex-wrap: wrap;

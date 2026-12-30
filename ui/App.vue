@@ -95,10 +95,18 @@ function orderEvents(j) {
   eventQuery.value = '#' + j.id
   location.hash = 'events'
 }
+const followAuto = ref(null)
 function created(j) {
   recent.value = j.id
   filter.value = 'all'
   orderQuery.value = ''
+  followAuto.value = null
+  if (j.auto) {
+    if (owning.value) return toast('已加入自动选车队列，工单 #' + j.id)
+    location.hash = 'orders'
+    if (j.planNow) followAuto.value = { id: j.id, until: performance.now() + 6500 }
+    return
+  }
   if (j.planNow) return dispatch(j)
   const v = dispatchCar.value
   if (
@@ -133,7 +141,10 @@ function dispatch(j) {
     return toast('车机匹配或任务已变化，请重新核对队列')
   jump('dispatch', car)
   dispatchId.value = j.id
-  multiCar.value = multiCar.value || new Set(j.route?.assignments?.map((a) => a.target)).size > 1
+  multiCar.value =
+    multiCar.value ||
+    (!!j.auto && dispatchCars.value.length > 1) ||
+    new Set(j.route?.assignments?.map((a) => a.target)).size > 1
   if (j.route && !['running', 'review'].includes(j.run?.state))
     planRequest.value = { id: j.id, rev: j.rev, map: j.route.map, serial: car.id, at: performance.now() }
 }
@@ -173,6 +184,30 @@ const page = ref(route()),
   modal = ref(null),
   now = ref(Date.now()),
   filter = ref('all')
+// Follow only the current submitter's fresh intent. A queued task, background
+// tab or restored session must never take the operator to another vehicle.
+watch([orders, followAuto, page, online, modal], () => {
+  const request = followAuto.value
+  if (!request) return
+  if (
+    performance.now() > request.until ||
+    location.hash !== '#orders' ||
+    !online.value ||
+    document.hidden ||
+    !document.hasFocus() ||
+    modal.value
+  ) {
+    followAuto.value = null
+    return
+  }
+  const j = orders.value.find((o) => o.id === request.id)
+  if (!j || page.value[0] !== 'orders') return
+  if (j.cancelled || j.run || j.auto?.phase === 'review') followAuto.value = null
+  else if (j.target && j.auto?.phase === 'assigned') {
+    followAuto.value = null
+    if (j.candidate && j.rev === 2) dispatch(j)
+  }
+})
 function savedVehicle() {
   try {
     return sessionStorage.getItem('fleet.selected') || ''
@@ -513,6 +548,7 @@ async function reconnect(v) {
         :initial-key="key"
         @focus-car="key = $event"
         @create="open('order', $event)"
+        @created="created"
         :plan-request="planRequest"
         @plan-consumed="planRequest = null"
         @owning="owning = $event"
@@ -525,6 +561,7 @@ async function reconnect(v) {
         :plan-request="planRequest"
         @plan-consumed="planRequest = null"
         :initial-target="navTarget"
+        @created="created"
         @consumed="navTarget = null"
         @owning="owning = $event"
         @create="open('order', $event)"

@@ -147,7 +147,7 @@ export class Jobs {
         .get(serial, map)?.id
     )
   }
-  bindRoute(id, serial, map, mapName, points, assignments) {
+  bindRoute(id, serial, map, mapName, points, assignments, automatic = false) {
     scope(serial, map)
     check(this.db.isTransaction, '点位工单需要事务')
     check(Array.isArray(points) && points.length > 0, '请至少选择一个地图点位')
@@ -158,7 +158,8 @@ export class Jobs {
       conflict(!used.has(name), '点位名称不能重复')
       used.add(name)
       const station = saved.get(name)
-      const binding = assignments ? { source: serial, sourceMap: map, assigned: assignments[i] } : null
+      const binding =
+        assignments || automatic ? { source: serial, sourceMap: map, assigned: assignments?.[i] } : null
       if (binding && p.temporary === true) {
         conflict(!station, '临时点名称与已有工位重复')
         check([p.x, p.y, p.yaw].every(Number.isFinite), '无效的临时点')

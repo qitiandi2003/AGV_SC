@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { Bonjour } from 'bonjour-service'
 import { Board } from './board.mjs'
 import { Jobs } from './jobs.mjs'
+import { Scheduler } from './scheduler.mjs'
 import { Navigation, checkedPoint } from './navigation.mjs'
 import { comparable } from './traffic.mjs'
 import { knownChassis } from './chassis.mjs'
@@ -38,6 +39,7 @@ export class Center {
    CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,src TEXT,dst TEXT,model TEXT,target TEXT,priority INTEGER,created INTEGER,rev INTEGER,cancelled INTEGER);
   `)
     this.jobs = new Jobs(this.db)
+    this.scheduler = new Scheduler(this)
     this.log('系统', '车队中控已启动')
     for (const g of gateways) {
       check(
@@ -201,6 +203,12 @@ export class Center {
       j.route = this.jobs.route(j.id)
       j.run = this.jobs.get(j.id, j.route)
       j.done = j.run?.state === 'done'
+      j.auto = this.scheduler.decision(j.id)
+      if (j.auto && !j.target) {
+        j.reason = j.cancelled ? '已撤销' : j.auto.reason
+        j.candidate = null
+        continue
+      }
       const match = vehicles.filter(
         (v) =>
           v.id &&
@@ -261,7 +269,12 @@ export class Center {
       orders: this.db
         .prepare('SELECT * FROM orders')
         .all()
-        .map((j) => ({ ...j, run: this.jobs.get(j.id), route: this.jobs.route(j.id) })),
+        .map((j) => ({
+          ...j,
+          run: this.jobs.get(j.id),
+          route: this.jobs.route(j.id),
+          auto: this.scheduler.decision(j.id),
+        })),
       journal: this.db.prepare('SELECT * FROM logs').all(),
     }
   }
@@ -335,7 +348,13 @@ export class Center {
           )
           src = route.points[0]?.name
           dst = route.points.at(-1)?.name
-          if (route.assignments !== undefined) {
+          if (route.auto === true) {
+            check(route.assignments === undefined, '自动选车不能同时指定车辆')
+            for (const point of route.points) {
+              check(point && typeof point.name === 'string', '请核对点位名称')
+              checkedPoint(nav.map, point)
+            }
+          } else if (route.assignments !== undefined) {
             check(
               Array.isArray(route.assignments) && route.assignments.length === route.points.length,
               '每个点位都需要指定执行车辆',
@@ -394,6 +413,7 @@ export class Center {
           '车机暂不可用',
         )
         check(snapshot.orders.filter((j) => !j.cancelled && !j.done).length < 200, '未处理工单已达上限')
+        if (route?.auto === true) target = model = ''
         const r = this.db
           .prepare(
             'INSERT INTO orders(src,dst,model,target,priority,created,rev,cancelled) VALUES (?,?,?,?,?,?,1,0)',
@@ -408,17 +428,22 @@ export class Center {
             nav.map.name || nav.currentMap().map_name,
             route.points,
             assignments,
+            route.auto === true,
           )
+        if (route?.auto === true) this.scheduler.enqueue(r.lastInsertRowid, nav)
         this.log(
           '工单',
           '登记 #' +
             r.lastInsertRowid +
             ' · ' +
-            (nav ? route.points.length + ' 个点位 · ' + target + ' · ' : '') +
+            (nav ? route.points.length + ' 个点位 · ' + (target || '自动选车') + ' · ' : '') +
             src.trim() +
             ' → ' +
             dst.trim(),
         )
+      } else if (path === '/orders/retry') {
+        check(seqId(d.id) && seqId(d.rev), '无效工单号')
+        this.scheduler.retry(d.id, d.rev)
       } else if (path === '/orders/cancel') {
         check(seqId(d.id) && seqId(d.rev), '无效工单号')
         this.jobs.cancel(d.id)
@@ -442,6 +467,7 @@ export class Center {
   }
   close() {
     this.closed = true
+    this.scheduler.close()
     clearInterval(this.refresh)
     this.browser?.stop()
     this.bonjour?.destroy()

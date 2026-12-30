@@ -5,7 +5,7 @@ import { label, online, readOnly, orders, toast } from './store'
 import Dispatch from './Dispatch.vue'
 
 const props = defineProps({ cars: Array, orderId: Number, initialKey: String, planRequest: Object })
-const emit = defineEmits(['owning', 'planConsumed', 'focusCar', 'create'])
+const emit = defineEmits(['owning', 'planConsumed', 'focusCar', 'create', 'created'])
 const panels = new Map()
 const camera = new Map()
 const owners = ref(new Set())
@@ -43,6 +43,7 @@ const nextOrders = computed(() =>
       props.cars.some((v) => v.id === j.target && v.navigation.traffic?.next === j.id),
   ),
 )
+const unassigned = computed(() => orders.value.filter((j) => j.auto && !j.target && !j.cancelled && !j.done))
 function planAll() {
   let count = 0
   let first
@@ -105,9 +106,13 @@ function status(v) {
       <Route />
       规划各车首单
     </button>
-    <div v-if="nextOrders.length" class="line">
+    <div v-if="nextOrders.length || unassigned.length" class="line">
+      <a v-if="unassigned.length && !owners.size" href="#orders" class="link">
+        自动选车 · {{ unassigned.length }} 单待分配
+      </a>
       <span v-for="j in nextOrders" :key="j.id">
         #{{ j.id }} · {{ ['', '低', '普通', '紧急'][j.priority] }} · {{ j.route.names[j.route.completed] }}
+        {{ j.auto ? ' · 自动分配给 ' + (cars.find((v) => v.id === j.target)?.host || j.target) : '' }}
       </span>
     </div>
   </section>
@@ -134,6 +139,7 @@ function status(v) {
         :initial-order="(task ? task.target === car.id : car.key === props.initialKey) ? tracked : 0"
         :plan-request="planRequest?.serial === car.id ? planRequest : null"
         @create="emit('create', $event)"
+        @created="emit('created', $event)"
         @plan-consumed="emit('planConsumed')"
         :ref="(node) => (node ? panels.set(car.key, node) : panels.delete(car.key))"
         @owning="ownership(car.key, $event)"

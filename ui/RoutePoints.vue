@@ -11,11 +11,14 @@ const props = defineProps({
   feed: Object,
 })
 const selected = defineModel({ required: true })
+const automatic = defineModel('automatic', { default: false })
 const indexes = computed(() => new Map(selected.value.map((p, i) => [p.name, i + 1])))
 const draft = defineModel('pending', { default: null })
 const name = ref('')
 const recipient = ref(props.base.id)
-const currentCar = computed(() => props.cars.find((c) => c.target === recipient.value))
+const currentCar = computed(() =>
+  props.cars.find((c) => c.target === (automatic.value ? props.base.id : recipient.value)),
+)
 const markers = computed(() => [
   ...props.stations.filter((p) => !indexes.value.has(p.name)),
   ...selected.value.map((p, i) => ({ ...p, name: i + 1 + ' · ' + p.name })),
@@ -98,7 +101,12 @@ const coords = (p) =>
         </div>
       </div>
       <div class="allocation">
-        <label v-if="cars.length > 1 || !currentCar">
+        <div class="assignment-mode" role="group" aria-label="派车方式">
+          <button type="button" :aria-pressed="!automatic" @click="automatic = false">指定车辆</button>
+          <button type="button" :aria-pressed="automatic" @click="automatic = true">中控自动选车</button>
+        </div>
+        <p v-if="automatic">整单交给一辆车。需要多车接力时，请切换到指定车辆。</p>
+        <label v-else-if="cars.length > 1 || !currentCar">
           新增站点用车
           <select aria-label="新增站点用车" v-model="recipient">
             <option v-if="!currentCar" disabled :value="recipient">车辆不可用，请重新选择</option>
@@ -153,7 +161,7 @@ const coords = (p) =>
               {{ p.name }}
               <small>{{ coords(p) }}</small>
               <select
-                v-if="cars.length > 1 || !valid(p)"
+                v-if="!automatic && (cars.length > 1 || !valid(p))"
                 :aria-label="'第 ' + (i + 1) + ' 站执行车辆'"
                 :value="valid(p) ? p.car.target : ''"
                 :aria-invalid="!valid(p)"
@@ -162,7 +170,7 @@ const coords = (p) =>
                 <option v-if="!valid(p)" value="" disabled>请重新分配</option>
                 <option v-for="car in cars" :key="car.target" :value="car.target">{{ car.label }}</option>
               </select>
-              <small v-else>{{ p.car.label }}</small>
+              <small v-else-if="!automatic">{{ p.car.label }}</small>
             </div>
             <button type="button" :disabled="i === 0" :aria-label="'上移 ' + p.name" @click="move(i, -1)">
               <ArrowUp />
@@ -194,6 +202,26 @@ const coords = (p) =>
   </section>
 </template>
 <style scoped>
+.assignment-mode {
+  display: flex;
+  background: #eff4fa;
+  border-radius: 9px;
+  padding: 4px;
+  gap: 4px;
+}
+.assignment-mode button {
+  flex: 1;
+  justify-content: center;
+  min-height: 34px;
+  color: #516887;
+  font-weight: 550;
+  border-radius: 6px;
+}
+.assignment-mode button[aria-pressed='true'] {
+  background: white;
+  box-shadow: 0 1px 4px #1a417022;
+  color: #1a56c6;
+}
 .allocation label {
   flex: none;
   font-size: 14px;

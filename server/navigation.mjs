@@ -111,6 +111,7 @@ export class Navigation {
     if (this.run) this.finish(false, note)
     this.note = note
     this.state = this.map = this.plan = this.pending = null
+    this.surveyPreview = null
     this.restSince = 0
     this.stations = []
     this.next = Date.now() + 3000
@@ -131,6 +132,8 @@ export class Navigation {
   displayMessage(calibration) {
     const s = this.state
     if (!s) return this.note
+    if (!s.running && !s.loading && !s.planning && s.preview_id && s.preview_id === this.surveyPreview)
+      return '选车评估已结束，未启动导航'
     // The gateway's top-level text can remain at its last command even when
     // newer localization samples have already confirmed a pose.
     if (!s.running && !s.loading && !s.planning) {
@@ -275,7 +278,10 @@ export class Navigation {
       check(typeof s.error === 'string', '车端回复无效')
       this.pending = null
       if (s.error) {
-        if (p.op === 'plan') this.plan = null
+        if (p.op === 'plan') {
+          if (this.plan?.survey) this.plan.survey.error = s.error
+          this.plan = null
+        }
         if (p.op === 'nav_start') this.finish(false, '启动被拒绝 · ' + s.error)
       } else {
         if (p.op === 'plan' && this.plan) this.plan.ack = true
@@ -303,6 +309,7 @@ export class Navigation {
     if (!matches(old, s)) {
       if (this.run) return this.reset('地图或定位会话已切换')
       this.plan = null
+      this.surveyPreview = null
       if (old?.map_id !== s.map_id) {
         this.map = null
         this.stations = s.map_id ? this.jobs.stations(this.serial, s.map_id) : []
@@ -322,9 +329,10 @@ export class Navigation {
         s.preview_id !== p.previous &&
         samePoint(s.goal, p.point) &&
         (!p.preview || p.preview === s.preview_id)
-      )
+      ) {
         p.preview = s.preview_id
-      else this.plan = null
+        this.surveyPreview = p.survey ? p.preview : null
+      } else this.plan = null
     }
     const r = this.run
     if (r && r.controller !== this.controllerSession()) return this.reset('底盘会话已变化，请现场复核')
@@ -352,7 +360,10 @@ export class Navigation {
       calibration = this.calibration()
     send(client, {
       type: 'dispatch',
-      state: s || null,
+      state:
+        s?.preview_id && s.preview_id === this.surveyPreview && !s.running
+          ? { ...s, goal: null, path: [], preview_id: '', can_start: false }
+          : s || null,
       note: this.displayMessage(calibration),
       owner: this.run?.client === client,
       preview: p?.client === client && p.preview ? { id: p.preview, order: p.order, point: p.point } : null,
@@ -500,7 +511,8 @@ export class Navigation {
         } else if (op === 'nav_start') {
           const p = this.plan
           check(
-            p?.client === client &&
+            !p?.survey &&
+              p?.client === client &&
               p.ack &&
               p.preview &&
               d.preview_id === p.preview &&

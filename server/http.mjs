@@ -178,7 +178,9 @@ export function webServer(createCenter, dist, lanConfig, startLan = serveLan) {
         return permissions(req, res, local, body)
       }
       if (!local) {
-        const order = req.method === 'POST' && ['/api/v1/orders', '/api/v1/orders/cancel'].includes(path)
+        const order =
+          req.method === 'POST' &&
+          ['/api/v1/orders', '/api/v1/orders/cancel', '/api/v1/orders/retry'].includes(path)
         check(
           (req.method === 'GET' && path !== '/api/v1/export') ||
             (order && req.headers.origin === 'http://' + host && operator(req)),

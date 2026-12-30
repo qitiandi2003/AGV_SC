@@ -560,6 +560,75 @@ try {
       .waitFor()
     c.write('/orders/cancel', { id: sharedId, rev: 3, request_id: 'cancel-shared', boot_id: c.boot })
     console.log('Chrome single-map order, temporary point and explicit cross-vehicle handoff passed')
+    state({ phase: 'idle', goal: null, path: [], preview_id: '', can_start: false })
+    secondSample({ phase: 'idle', goal: null, path: [], preview_id: '', can_start: false })
+    await page.locator('nav a[href="#dispatch"]').click()
+    await page.locator('.lane:visible .other-vehicle').waitFor()
+    await page.locator('.lane-head').first().click()
+    await page.locator('svg.chart.picking').click()
+    const startA = packets.length,
+      startB = out.length
+    await button('自动选车并规划').click()
+    await page.locator('.queue').waitFor()
+    const waitUntil = async (fn) => {
+      for (let i = 0; i < 160 && !fn(); i++) await page.waitForTimeout(25)
+      assert.ok(fn(), JSON.stringify(c.snapshot().orders.find((j) => j.auto)))
+    }
+    await waitUntil(() => packets.length > startA && out.length > startB)
+    const autoOrder = c.snapshot().orders.find((j) => j.auto)
+    assert.equal(autoOrder.target, '')
+    function answer(gateway, packet, update, id, length) {
+      assert.equal(packet.op, 'plan')
+      gateway.receive({ type: 'navigation.reply', request_id: packet.request_id, error: '' })
+      const pos = gateway.state.localization
+      update({
+        goal: packet,
+        path: [
+          [pos.x, pos.y],
+          [packet.x, packet.y],
+        ],
+        preview_id: id,
+        can_start: true,
+        length,
+      })
+    }
+    answer(nav, packets.at(-1), state, 'probe-a', 11)
+    assert.throws(
+      () => nav.command(nav.plan.client, { ...nav.state, op: 'nav_start', confirm: true }),
+      /预览已失效/,
+    )
+    answer(n, out.at(-1), secondSample, 'probe-b', 6)
+    await waitUntil(() => out.length > startB + 1)
+    assert.equal(c.jobs.route(autoOrder.id).current.assigned.target, second)
+    assert.equal(packets.length, startA + 1)
+    assert.equal(out.length, startB + 2)
+    answer(n, out.at(-1), secondSample, 'chosen-b', 6)
+    await reviewButton(high).waitFor()
+    assert.ok(await reviewButton(high).isEnabled())
+    assert.equal(c.jobs.get(autoOrder.id), null)
+    assert.ok([...packets.slice(startA), ...out.slice(startB)].every((p) => p.op === 'plan'))
+    await page.locator('nav a[href="#orders"]').click()
+    const autoRow = page.locator('#order-' + autoOrder.id)
+    await autoRow.getByRole('button', { name: '详情' }).click()
+    await autoRow.getByText(/6.00 m · 已选/).waitFor()
+    c.write('/orders/cancel', { id: autoOrder.id, rev: 2, request_id: 'cancel-auto', boot_id: c.boot })
+    await button('新建工单').click()
+    await page.locator('dialog select[name=target]').selectOption(serial)
+    await button('中控自动选车').click()
+    await button('全选工位').click()
+    await button('加入队列').click()
+    await waitUntil(() => c.snapshot().orders.some((j) => j.auto && !j.cancelled))
+    const queued = c.snapshot().orders.find((j) => j.auto && !j.cancelled)
+    assert.equal(queued.route.names.length, 3)
+    c.write('/orders/cancel', {
+      id: queued.id,
+      rev: queued.rev,
+      request_id: 'cancel-auto-multi',
+      boot_id: c.boot,
+    })
+    console.log(
+      'Chrome automatic dispatch, private survey, winning vehicle preview and whole-order mode passed',
+    )
   } finally {
     clearInterval(pulse2)
     n.close()

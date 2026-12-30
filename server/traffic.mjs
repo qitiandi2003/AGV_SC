@@ -34,7 +34,9 @@ export function nearby(n, now = Date.now()) {
     const s = other.state
     const position = comparable(n.map, other.map) ? pose(other, now) : null
     const path =
-      position && (s.running || (s.preview_id && s.can_start && !s.planning)) && s.path.every(validPair)
+      position &&
+      (s.running || (s.preview_id && s.preview_id !== other.surveyPreview && s.can_start && !s.planning)) &&
+      s.path.every(validPair)
         ? s.path
         : []
     return {
@@ -118,6 +120,7 @@ export function ticket(n, now = Date.now()) {
   const p = n.plan
   if (
     n.run ||
+    p?.survey ||
     !p?.ack ||
     !p.preview ||
     p.preview !== n.state?.preview_id ||
